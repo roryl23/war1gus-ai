@@ -1,0 +1,131 @@
+{
+  "schema": 1,
+  "evidence_rule": "A typed publication is necessary but never proof alone: require a causally linked native actor/target execution and changed engine effect. Complete coverage also requires the closed loaded-engine action catalog to contain no unclassified available options. Missing available capabilities remain uncovered.",
+  "learning_contract": {
+    "state_protocol": 5,
+    "header_words": 22,
+    "entity_words": 19,
+    "entity_features": 64,
+    "candidate_words": 13,
+    "candidate_features": 115,
+    "catalog_version": 10,
+    "policy_version": 5,
+    "checkpoint_version": 7
+  },
+  "normal_races": {
+    "human": {
+      "worker": "unit-peasant",
+      "first_hall": "unit-human-first-town-hall",
+      "buildings": ["unit-human-town-hall", "unit-human-farm", "unit-human-barracks", "unit-human-lumber-mill", "unit-human-blacksmith", "unit-human-stable", "unit-human-church", "unit-human-tower", "unit-human-guard-tower"],
+      "train": ["unit-peasant", "unit-footman", "unit-archer", "unit-human-catapult", "unit-knight", "unit-cleric", "unit-conjurer", "unit-sorceress"],
+      "research": ["upgrade-sword1", "upgrade-sword2", "upgrade-arrow1", "upgrade-arrow2", "upgrade-human-shield1", "upgrade-human-shield2", "upgrade-horse1", "upgrade-horse2", "upgrade-healing", "upgrade-far-seeing", "upgrade-invisibility", "upgrade-scorpion", "upgrade-rain-of-fire", "upgrade-water-elemental", "upgrade-hail", "upgrade-freeze"],
+      "spells": ["spell-healing", "spell-far-seeing", "spell-invisibility", "spell-summon-scorpions", "spell-rain-of-fire", "spell-summon-elemental", "spell-hail", "spell-freeze"],
+      "summons": ["unit-scorpion", "unit-water-elemental"],
+      "heroes": ["unit-lothar", "unit-wounded-lothar", "unit-medivh"],
+      "catapult_hold_fire": "unit-human-catapult-noattack",
+      "tech_buildings": ["unit-human-lumber-mill", "unit-human-blacksmith", "unit-human-church", "unit-human-stable", "unit-human-tower", "unit-human-guard-tower"]
+    },
+    "orc": {
+      "worker": "unit-peon",
+      "buildings": ["unit-orc-town-hall", "unit-orc-farm", "unit-orc-barracks", "unit-orc-lumber-mill", "unit-orc-blacksmith", "unit-orc-kennel", "unit-orc-temple", "unit-orc-tower", "unit-orc-watch-tower"],
+      "train": ["unit-peon", "unit-grunt", "unit-spearman", "unit-orc-catapult", "unit-raider", "unit-necrolyte", "unit-warlock"],
+      "research": ["upgrade-axe1", "upgrade-axe2", "upgrade-spear1", "upgrade-spear2", "upgrade-orc-shield1", "upgrade-orc-shield2", "upgrade-wolves1", "upgrade-wolves2", "upgrade-raise-dead", "upgrade-dark-vision", "upgrade-unholy-armor", "upgrade-spider", "upgrade-poison-cloud", "upgrade-daemon"],
+      "spells": ["spell-raise-dead", "spell-dark-vision", "spell-unholy-armor", "spell-summon-spiders", "spell-poison-cloud", "spell-summon-daemon"],
+      "summons": ["unit-spider", "unit-daemon", "unit-the-dead"],
+      "first_hall": "unit-orc-first-town-hall",
+      "catapult_hold_fire": "unit-orc-catapult-noattack",
+      "heroes": ["unit-grizelda", "unit-garona"],
+      "tech_buildings": ["unit-orc-lumber-mill", "unit-orc-blacksmith", "unit-orc-temple", "unit-orc-kennel", "unit-orc-tower", "unit-orc-watch-tower"]
+    }
+  },
+  "shared": {
+    "construction": ["unit-road", "unit-wall"],
+    "orders": ["stop", "stand-ground", "explore", "move", "patrol", "attack-ground", "resource-location", "attack", "follow", "resource", "repair", "return-goods", "build-at", "cast-position", "cast-unit", "train", "research", "cast-auto", "unit-mode", "cancel-build", "cancel-research", "cancel-training"],
+    "dynamic_research": {
+      "human": ["upgrade-human-barding1", "upgrade-human-barding2", "upgrade-human-LightArmor1", "upgrade-human-LightArmor2", "upgrade-human-CatapultAmmo1", "upgrade-human-BuildingArmor1", "upgrade-human-BuildingArmor2", "upgrade-human-CatapultSpeed"],
+      "orc": ["upgrade-orc-saliva1", "upgrade-orc-saliva2", "upgrade-orc-LightArmor1", "upgrade-orc-LightArmor2", "upgrade-orc-CatapultAmmo1", "upgrade-orc-BuildingArmor1", "upgrade-orc-BuildingArmor2", "upgrade-orc-CatapultSpeed"]
+    },
+    "spell_research": {
+      "human": {
+        "upgrade-healing": {"spell": "spell-healing", "actor": "unit-cleric", "verb": "cast-unit", "target_kind": "wounded-ally"},
+        "upgrade-far-seeing": {"spell": "spell-far-seeing", "actor": "unit-cleric", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-invisibility": {"spell": "spell-invisibility", "actor": "unit-cleric", "verb": "cast-unit", "target_kind": "owned-unit"},
+        "upgrade-scorpion": {"spell": "spell-summon-scorpions", "actor": "unit-conjurer", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-water-elemental": {"spell": "spell-summon-elemental", "actor": "unit-conjurer", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-rain-of-fire": {"spell": "spell-rain-of-fire", "actor": "unit-conjurer", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-hail": {"spell": "spell-hail", "actor": "unit-sorceress", "verb": "cast-unit", "target_kind": "owned-unit"},
+        "upgrade-freeze": {"spell": "spell-freeze", "actor": "unit-sorceress", "verb": "cast-unit", "target_kind": "enemy-unit"}
+      },
+      "orc": {
+        "upgrade-raise-dead": {"spell": "spell-raise-dead", "actor": "unit-necrolyte", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-dark-vision": {"spell": "spell-dark-vision", "actor": "unit-necrolyte", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-unholy-armor": {"spell": "spell-unholy-armor", "actor": "unit-necrolyte", "verb": "cast-unit", "target_kind": "owned-unit"},
+        "upgrade-spider": {"spell": "spell-summon-spiders", "actor": "unit-warlock", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-poison-cloud": {"spell": "spell-poison-cloud", "actor": "unit-warlock", "verb": "cast-position", "target_kind": "caster-position"},
+        "upgrade-daemon": {"spell": "spell-summon-daemon", "actor": "unit-warlock", "verb": "cast-position", "target_kind": "caster-position"}
+      }
+    },
+    "stat_research": {
+      "human": {
+        "upgrade-sword1": ["unit-footman", "PiercingDamage"],
+        "upgrade-sword2": ["unit-footman", "PiercingDamage"],
+        "upgrade-arrow1": ["unit-archer", "PiercingDamage"],
+        "upgrade-arrow2": ["unit-archer", "PiercingDamage"],
+        "upgrade-human-shield1": ["unit-footman", "Armor"],
+        "upgrade-human-shield2": ["unit-footman", "Armor"],
+        "upgrade-horse1": ["unit-knight", "Speed"],
+        "upgrade-horse2": ["unit-knight", "Speed"],
+        "upgrade-human-barding1": ["unit-knight", "Armor"],
+        "upgrade-human-barding2": ["unit-knight", "Armor"],
+        "upgrade-human-LightArmor1": ["unit-archer", "Armor"],
+        "upgrade-human-LightArmor2": ["unit-archer", "Armor"],
+        "upgrade-human-CatapultAmmo1": ["unit-human-catapult", "PiercingDamage"],
+        "upgrade-human-BuildingArmor1": ["unit-human-town-hall", "Armor"],
+        "upgrade-human-BuildingArmor2": ["unit-human-town-hall", "Armor"],
+        "upgrade-human-CatapultSpeed": ["unit-human-catapult", "Speed"]
+      },
+      "orc": {
+        "upgrade-axe1": ["unit-grunt", "PiercingDamage"],
+        "upgrade-axe2": ["unit-grunt", "PiercingDamage"],
+        "upgrade-spear1": ["unit-spearman", "PiercingDamage"],
+        "upgrade-spear2": ["unit-spearman", "PiercingDamage"],
+        "upgrade-orc-shield1": ["unit-grunt", "Armor"],
+        "upgrade-orc-shield2": ["unit-grunt", "Armor"],
+        "upgrade-wolves1": ["unit-raider", "Speed"],
+        "upgrade-wolves2": ["unit-raider", "Speed"],
+        "upgrade-orc-saliva1": ["unit-raider", "RegenerationRate"],
+        "upgrade-orc-saliva2": ["unit-raider", "RegenerationRate"],
+        "upgrade-orc-LightArmor1": ["unit-spearman", "Armor"],
+        "upgrade-orc-LightArmor2": ["unit-spearman", "Armor"],
+        "upgrade-orc-CatapultAmmo1": ["unit-orc-catapult", "PiercingDamage"],
+        "upgrade-orc-BuildingArmor1": ["unit-orc-town-hall", "Armor"],
+        "upgrade-orc-BuildingArmor2": ["unit-orc-town-hall", "Armor"],
+        "upgrade-orc-CatapultSpeed": ["unit-orc-catapult", "Speed"]
+      }
+    },
+    "summoned_abilities": {"unit-spider": "spell-slow", "unit-scorpion": "spell-poison"},
+    "scenario_conditional": {
+      "first_town_hall": "Transient construction only when starting without a hall; verify transformed completed normal hall and actual spent resources.",
+      "heroes": "Owned on campaign/seeded maps only, never trainable. Medivh is a human hero with spell-summon-spiders and spell-summon-daemon (scripts/units.lua:255-266); fixture unlocks their spell dependencies without labeling orc research as normal human production.",
+      "catapult_hold_fire": "Dynamic button transforms catapult to noattack and fire-at-will returns it; require real typed unit-mode model action and observed transform.",
+      "summons": "A caster summon must create an owned unit, then the model must select the summon in a later callback and observe its attack/move or poison/slow effect.",
+      "saved_cargo": "The named cargo scenario seeds separate gold/wood workers before callbacks with the native saved-unit loader's resources-held and current-resource fields. This is a declared initial game state, not harvested cargo or a model outcome; only a subsequently published return-goods and same-worker native deposit prove return-goods.",
+      "initial_resources": "The --gold and --wood fixture parameters set starting game-player resources and are recorded in each report; collect varied non-heldout resource profiles to cover normal opening affordability without changing model inference.",
+      "initial_workers": "The --starting-workers fixture parameter (1..16, default 3) changes primary worker supply demand without seeding a farm. Actual primary and all owned worker counts are observed from native units at startup and recorded with the requested count; additional scenario cargo workers remain distinct.",
+      "procedural_geography": "The --size fixture supports 64 or 128 tiles; economy/opening maps include distinct near and far mines and forest patches under randomized translation/reflection, rather than copying heldout map geometry.",
+      "magic_casters": "The magic scenario places casters on a protected flank, fresh summoners because summon spells exhaust a caster's maximum mana, genuine killed enemy units with long-lived native corpses for raise-dead, and a friendly frontliner adjacent to durable live enemies for hail and summoned status spells. Normal combat and modes fixtures retain their own geometry.",
+      "reproducible_seeds": "The layout uses the requested --seed, Lua math.random uses its reduced nonnegative simulation seed, and the native synchronized RNG is initialized by Stratagus InitSyncRand to the fixed 0x87654321 after map loading (stratagus/src/stratagus/util.cpp:72-75, game/game.cpp:941-944). Reports record these distinct seed sources without mutating saved-game metadata.",
+      "technology": "The technology fixture starts with all normal-race production/research buildings and at least one owned unit of each normally trainable type safely separated from passive enemies; no research is pre-unlocked. A separately wounded human footman near the cleric supplies a legal healing unlock target without moving the original footman stat witness. Technology casters begin at their actual native maximum mana via SetUnitVariable; source-gated spell research uses an unchanged full-mana caster and the same eligible target or coordinate for native read-only false-to-true availability probes across a completed research job. Actual spell effects separately prove cast capabilities. Teacher can train additional units and complete actual multilevel research chains while stat witnesses survive. Evaluate remains model-only."
+    },
+    "unavailable_by_game_definition": {
+      "board": "No controllable normal-race transporter with transport capacity; gold-mine MaxOnBoard is not troop transport (scripts/buildings.lua, balancing.lua). Custom-map transporter changes scenario availability.",
+      "unload": "No compatible occupied troop transporter among normal game units; custom-map transporter changes scenario availability.",
+      "upgrade-to": "No Action=upgrade-to game button/producer; keep and spire are NotConstructable and are not hall-upgrade actions (scripts/buildings.lua:181-189).",
+      "cast-self": "All explicit spell targets in scripts/spells.lua are position or unit; none target self.",
+      "cancel-upgrade-to": "No upgrade-to production relation to cancel.",
+      "worker-attack": "Peasant/peon CanAttack=false in scripts/units.lua:132-139; attack is not a valid model command for workers.",
+      "human:owned-hero:unit-wounded-lothar:move": "Wounded Lothar has only Still animation (scripts/units.lua:246-253; scripts/anim.lua:507); native CanMove is false, so a model-issued move cannot be a legal effect even when the campaign hero is owned.",
+      "noncombat-hero-damage": "Grizelda/Garona and wounded Lothar have no attack damage in scripts/units.lua:71-82,246-253; do not claim combat damage for these scenario-owned units."
+    }
+  }
+}

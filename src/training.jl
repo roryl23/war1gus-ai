@@ -44,8 +44,8 @@ function _pack_ppo_batch(
  total_entities = sum(length(step.observation.entities) for step in steps)
  total_candidates = sum(length(step.observation.candidates) for step in steps)
  headers = Matrix{Float32}(undef, STATE_HEADER_WORDS, count)
- entities = Matrix{Float32}(undef, ENTITY_WORDS, total_entities)
- candidates = Matrix{Float32}(undef, CANDIDATE_WORDS, total_candidates)
+ entities = Matrix{Float32}(undef, ENTITY_FEATURE_COUNT, total_entities)
+ candidates = Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, total_candidates)
  entity_offsets = Vector{Int}(undef, count + 1)
  candidate_offsets = Vector{Int}(undef, count + 1)
  first_waits = Vector{Bool}(undef, count)
@@ -78,6 +78,20 @@ function _pack_ppo_batch(
   for entity in observation.entities
    _feature_column!(entities, next_entity, _entity_features(entity))
    next_entity += 1
+  end
+  for (local_index, entity) in enumerate(observation.entities)
+   column = entity_offsets[index] + local_index - 1
+   goal_index = Int(entity.words[17])
+   if iszero(goal_index)
+    @inbounds for row in 52:64
+     entities[row, column] = 0.0f0
+    end
+   else
+    goal_column = entity_offsets[index] + goal_index - 1
+    @inbounds for row in 1:13
+     entities[row + 51, column] = entities[row, goal_column]
+    end
+   end
   end
   for candidate in observation.candidates
    _feature_column!(candidates, next_candidate, _candidate_features(candidate))
@@ -801,11 +815,7 @@ function _constant_zeros_like(array::AbstractMatrix{Float32}, rows::Int, columns
 end
 ChainRulesCore.@non_differentiable _constant_zeros_like(::AbstractMatrix{Float32}, ::Int, ::Int)
 
-function _ppo_loss(
- policy::AiPolicy, batch::PpoBatch, clip_epsilon::Float32,
- value_coefficient::Float32, entropy_coefficient::Float32,
- temperature::Union{Nothing,Float32}=nothing,
-)
+function _packed_forward(policy::AiPolicy, batch::PpoBatch; actor_only::Bool=false)
  count = length(batch.actions)
  header_embeddings = policy.header_encoder(batch.headers)
  if isempty(batch.entities)
@@ -837,8 +847,18 @@ function _ppo_loss(
  )
  score_inputs = vcat(candidate_context, candidate_embeddings, references)
  scores = vec(policy.score_head(score_inputs)) .+ batch.bootstrap_scores
+ actor_only && return scores
  values = vec(policy.value_head(vcat(global_context, entity_context)))
+ return scores, values
+end
 
+function _ppo_loss(
+ policy::AiPolicy, batch::PpoBatch, clip_epsilon::Float32,
+ value_coefficient::Float32, entropy_coefficient::Float32,
+ temperature::Union{Nothing,Float32}=nothing,
+)
+ count = length(batch.actions)
+ scores, values = _packed_forward(policy, batch)
  # Segment reductions and GPU ragged gathers use custom rules; clipping retains
  # ordinary Flux AD semantics, including min/max/clamp tie behavior.
  statistics = isnothing(temperature) ? _segmented_policy_statistics(

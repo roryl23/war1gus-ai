@@ -8,21 +8,21 @@ state remains owned by this submodule.
 ## Architecture
 
 Stratagus starts the compiled application on demand and communicates with it on
-localhost through its `AiProcessor*` TCP API. Protocol v3 carries economy and
-reward totals plus records for on-map units, buildings, resources, and neutral
-roads, plus observation-only owned workers inside resource hosts. The server
-selects an owned actor, an order, and then any required target
+localhost through its `AiProcessor*` TCP API. The outer protocol uses `init5`
+and the inner observation uses `state5`: a 22-word header, 19-word entity records,
+and 13-word candidate records carry economy and reward totals plus on-map units,
+buildings, resources, and neutral roads, and observation-only owned workers
+inside resource hosts. Older runtime frames are rejected, not translated.
+The server selects an owned actor, an order, and then any required target
 entity or exact map coordinates in successive requests. Candidate pages keep
 every offered actor, target, and coordinate reachable without truncating the
 catalog at 512 choices per request.
 
-For owned workers, the engine exposes `GetUnitVariable(slot, "CurrentAction")`
-as the numeric `UnitAction` ordinal (0–21), and
-`GetUnitVariable(slot, "ResourcePhase")` as the existing resource-order state
-(0–120, or 0 when the current action is not Resource). Lua packs the action
-with the existing low four status flags in entity word 11; the policy reads
-action/32 + flags/512. Word 14 packs exact resource phase above the low eight
-sight-range bits; the policy reads phase/128 + sight/32768, preserving distinct
+For every owned entity, the engine exposes `GetUnitVariable(slot, "CurrentAction")`
+as the numeric `UnitAction` ordinal. Lua packs that action above the existing
+low four status flags in entity word 11; the policy reads action/32 + flags/512.
+For owned workers only, word 14 additionally packs exact resource phase above
+the low eight sight-range bits; the policy reads phase/128 + sight/32768, preserving distinct
 phases even at adjacent phase and sight boundaries. For action 20
 (Resource), phase 5 is travel toward a source, 60 is active extraction, and
 70 is return toward a depot, so an active order is not mistaken for gathering
@@ -30,30 +30,60 @@ throughout travel or return. The observation retains carried resource kind
 and amount; the policy decodes the packed cargo ID before bounding it, so
 different carried resources do not collapse into the same feature.
 A resource-order worker inside a mine or depot remains visible as
-an observation-only entity, not a selectable actor or target. These fields
-reuse the 14-word entity record without changing protocol width.
+an observation-only entity, not a selectable actor or target. Word 14 retains
+its packed sight/phase meaning. Entity words 15–19 describe the current order:
+15 is its native resource ID, 16 its argument identifier hash (or zero), 17
+is its goal entity index (or zero), and 18–19 are its target X and Y plus one
+(both zero when absent). Physical native IDs and entity ordinals remain on
+the wire only for lookup and command publication, not as learned numeric
+identity features. The policy embeds a goal by copying the referenced entity's
+semantic feature vector into the owning entity's final 13 features.
+The native `CurrentOrder*` getters require a newly built Stratagus; Lua cannot
+recover these values from the older engine. Pending resource assignments are
+distinct from goods already carried, and a finished/flushed order replacement
+is visible in the next observation rather than retaining the previous order.
 
-The engine derives build, train, upgrade, research, and spell choices from its
-registered producer and caster definitions. Lua offers movement, combat,
-transport, stop, and cancellation orders to selectable owned actors. Stop is
-offered only for non-idle actors: stopping an idle unit is an accepted no-op.
-Stand-ground is not an exploratory candidate because repeated hold orders
-suppress ordinary autonomous attacks; the engine command itself remains
-available outside this candidate catalog. Buildings under construction or
-training remain observations but are not selectable actors: stop/cancel orders
-would discard the first hall or interrupt troop production.
+Native pending instant typed unit-mode orders retain their `Instant` flag
+through save/load. In both-race native `SaveGame`/fresh-process `StartSavedGame`
+smokes, saves at cycle 3 resumed with the first unit action at cycle 5,
+transformed at cycle 5, and settled at cycle 6 with HP and owners preserved.
+This tests native persistence, not policy selection.
+
+The engine derives build, train, upgrade, research, spell, autocast, and registered
+unit-mode choices from its producer, caster, and mode definitions. Lua offers
+movement, combat, transport, stop, stand-ground, and cancellation orders to
+selectable owned actors; each complete no-target or entity order passes the
+engine's exact legality preview. Stop is offered only for non-idle actors:
+stopping an idle unit is an accepted no-op. Stand-ground is selectable, not
+forced. Busy construction, training, research, and upgrade producers offer only
+their legal cancellation actions; selecting them does not automatically interrupt
+the ongoing job. Other actors retain their normal legal actions.
+
+Owned walls and roads with `IsNotSelectable` remain in observations and
+asset totals, but are excluded from the actor catalog. Otherwise a policy
+can repeatedly select stand-ground on a wall instead of advancing production.
+
+`cast-auto` requests one legal engine autocast invocation with automatic target
+selection; it does not toggle the unit's persistent autocast setting.
+`explore` is currently a selected-point move alias, not autonomous fog
+exploration.
+
 Harvesting choices are restricted to peasants and peons:
 `resource-location` targets forest tiles containing trees, while `resource`
 targets live gold mine entities. Return-goods targets are filtered by the
 worker's carried resource: a depot must store that resource, rather than merely
 being a friendly building.
+For `resource-location`, an offered X retains every legal forest X; the Y
+shown alongside it is the nearest legal forest point for context only. The
+actual Y remains a model-selected coordinate, with final legality checked
+against the selected X and Y.
 When a compatible depot is available, a worker carrying goods on a resource
-order is left to deposit them; a loaded worker whose resource order stopped is
-offered only return-goods. The last active harvester is also protected once a
-depot is complete. Additional empty-handed harvesters can still build; idle
-workers and resource orders receive a soft exploration preference when fewer
-than two workers are harvesting. Other position actions retain normal map
-coordinates.
+order is left to deposit them; a loaded worker whose resource order stopped can
+choose return-goods and other legal actions. The last active harvester is also
+protected once a depot is complete. Additional empty-handed harvesters can
+still build; idle workers and resource orders receive a soft exploration
+preference when fewer than two workers are harvesting. Other position actions
+retain normal map coordinates.
 
 Build-site coordinates for every building, including the first town hall, are
 limited to sites `AiCanBuildAt` reports legal during staged target selection.
@@ -73,6 +103,13 @@ entity choices preview the complete command with its actual target.
 Candidate identities and `wait` stay unchanged; available combat training and
 its idle producer still receive an exploration preference rather than a forced
 order.
+
+First-hall completion refunds the actual unit owner, rather than the current
+observer player; normal forced transforms charge the destination's cost.
+Native human/orc opening teacher runs at seeds 4273/4274 observed first-hall
+`Ident` changes to ordinary halls at cycles 3200/3072, respectively, then
+resumed production. Neither run proves the learned policy makes these choices.
+
 Stratagus independently revalidates the command at publication and execution;
 a formerly legal target or affordable order can become stale. A rejected
 publication still incurs the bounded −5 training penalty, not a reward.
@@ -107,14 +144,34 @@ batched Flux layers. Fused entity-pooling/reference and categorical-reduction
 derivatives avoid allocating a full-batch gradient for each observation.
 Activations are recomputed after every optimizer update; GAE, clipping,
 optimizer behavior, and the default four full-batch epochs are unchanged.
-Weights and features remain Float32. Existing catalog-v4 through v8 and
-reward-v3 checkpoints load with a logged contract migration; the next save
-writes catalog-v9/reward-v4 metadata without resetting learned weights or
-optimizer state. The newly exposed worker signals still need training.
+Weights and features remain Float32. The wire format is 22 header, 19 entity
+and 13 candidate words; the entity encoder produces 64 features, including
+13 semantic goal-reference features. The candidate encoder produces 115:
+10 scalar transforms, 19 kind one-hots, 27 verb one-hots, 32 action-identity
+hash bits and 27 offered-verb-mask bits. Candidate word 8 is the verb ID,
+words 9–10 are gold/wood cost, word 11 is ready count for a unit-type
+argument (zero otherwise), word 12 is the signed bootstrap score, and word
+13 is the root actor's offered-action mask. At actor selection, each of its
+27 bits reflects a positive semantic verb offered by that actor's exact
+action-menu preflight; Wait, paging, and deeper stages carry zero. The mask
+only describes existing legal choices: no choices are removed. Gold and wood
+normalize by 20,000; ready count normalizes by 32.
+Checkpoint v7/catalog v10/policy v5 rejects legacy files on normal load.
+Explicit v4/v5/v6-to-v7 migration is a non-parity weight warm-start: numeric
+entity identity/reference and obsolete goal encodings are discarded, new
+semantic and mask columns begin at zero, and the PPO optimizer is reset.
+Migration leaves its source untouched, preserves the saved PPO update count,
+and records provenance; it neither provides a runtime compatibility shim nor
+promises identical inference scores. State4 demonstration corpora must be
+freshly recollected as state5, not padded or implicitly converted.
 Batched arithmetic can differ from scalar evaluation by Float32 rounding.
 TCP frames are bulk-decoded, and each selected index is sent in one four-byte
 write with `TCP_NODELAY`. Terminal messages are validated without materializing
 unused observation records.
+Terminal states retain the full 19-word record for every observed entity,
+with zero candidates. At the configured cycle timeout the native callback
+sends that complete terminal snapshot and final reward so the Julia episode
+is finalized; a timeout is not merely a launcher-side kill.
 
 Normal-play asynchronous polling skips world snapshots while waiting for or
 discarding a reply. New requests and usable replies still take fresh snapshots
@@ -140,6 +197,475 @@ snapshot and its packed trajectory batch to the training device, then moves
 the trained state back before publication. Action selection, frozen-opponent
 evaluation, and checkpoint files always use CPU state, so checkpoints remain
 portable between GPU-enabled and CPU-only hosts.
+
+### Explicit checkpoint migration and offline imitation
+
+Run these commands from `scripts/ai/war1gus`, using private output paths:
+
+```sh
+julia --project=. migrate_checkpoint.jl SOURCE_V4_V5_OR_V6.jls PRIVATE_V7.jls
+julia --project=. offline_fit.jl FRESH_STATE5_DEMONSTRATIONS.jsonl PRIVATE_V7.jls TRAINED_V7.jls --epochs 3
+```
+
+The source and destination must differ, and neither tool overwrites an existing
+destination. Migrate the frozen opponent separately before using it with this
+policy. Explicit migration accepts compatible v4, v5, or v6 checkpoints and
+writes v7; normal loading never migrates checkpoints or demonstration data
+implicitly. Start the first offline fit from an explicitly migrated v7
+checkpoint. Later fits can take the previous fitted v7 output as their source
+for iterative refinement, always writing a distinct fresh destination.
+Demonstration JSONL events must supply freshly collected full state5 packed
+states and zero-based selected indices; old state4 rows cannot be padded.
+The offline fit reserves at least one training example per semantic stratum
+(stage, verb, product, and structurally referenced actor unit type) before
+drawing an approximately sized held-out set. Singleton capabilities remain in
+training rather than disappearing into held-out evaluation; only strata with
+multiple examples contribute held-out rows. Sampling balances stages. When
+actor-stage demonstrations contain both Wait and productive choices, each gets
+half of actor-stage draws, regardless of corpus frequency. Productive actor
+choices then balance verb, product, and actor unit type before sampling a row;
+action and target stages likewise balance verb, product or spell, and actor
+type. Unit type is the full hash of the referenced entity, not an actor slot or
+entity ordinal; actor Wait has no attributed type. Targets and map coordinates
+remain examples within a command, not separate strata. More productive actor
+examples can expose initiation opportunities, but raising their share also
+risks acting when Wait would preserve an ongoing order.
+The fitter reports held-out categorical loss and accuracy after every epoch
+and trains only the actor on full authoritative candidate catalogs.
+The critic receives no fabricated
+targets; supervised Adam is separate from the fresh, standard PPO optimizer
+state saved alongside the portable fitted policy. Fit does not modify its
+source, promote the output automatically, or script inference.
+Keep gameplay evaluation and outcome-based capability checks separate from the demonstration collector.
+
+The staged teacher collects examples through normal five-cycle callbacks,
+using effect-backed identifiers to track orders across multiple cycles.
+Model-only evaluation does not invoke the teacher or collect demonstrations.
+Neither the offline fitter nor this collection procedure proves improved
+learned gameplay or complete capability coverage; assess those through
+separate outcome-based evaluations.
+
+In collection, the tactical teacher preserves its own accepted attack order
+while the actor remains in native Attack6 and has not yet damaged the selected
+target. Proximity alone does not switch that actor to stand-ground; matching
+native actor-and-target damage releases the hold, as does a departed attack or
+unavailable target. This affects teacher proposals only, not model actions,
+native autoattack, or the strict proof rules below.
+
+For additional economy teacher data, `--scenario economy-diverse --size 128`
+uses the same economy teacher in collection and greedy checkpoint evaluator in
+evaluation; the existing `economy` scenario is unchanged. Seed-controlled
+corners host four real active players, with 12–16 shuffled mine alternatives
+and local, edge, and central forests. The report's `initial_context` records
+the actual initial units and player resources rather than inferring them from
+the generated map. Native 128-tile cases with seeds 4300–4306 completed;
+seed 4300 measured 42 active entities across four players. These are scenario
+and teacher-path observations, not evidence of learned economy capability.
+
+### Generated four-player match trajectories
+
+`--scenario match` is a separate collection/evaluation path, not a capability
+fixture. By default every seat starts with a normal completed town hall, three
+workers, one neutral road near its hall, 2000 gold, 1000 wood, its own nearby
+neutral mine and forest, and no seeded army or research. The seeded/reflected
+64- or 128-tile map has four active computer players; the engine's native
+free-for-all rule makes every pair hostile after map loading (a queued Lua
+diplomacy request at map load is not enough). The selected seat uses
+`war1gus-ai`; by default the other three use the existing native
+`wc1-land-attack` AI, not teacher scripts or extra inference servers. For
+**collect --scenario match** only, `--opponent-ai passive` binds all three
+nonselected seats to the already registered `wc1-passive` AI instead. This
+changes training opponents, not the selected learner's inference or any
+heldout map/evaluation opponent. Passive AI does not issue its own build,
+harvest, or attack orders, but native unit reactions remain possible; do not
+interpret it as a replay of any frozen checkpoint. `--opponent-ai classic`
+is the default, including evaluation; passive is rejected for all other
+scenarios and modes. Race alternates by seat relative to the selected seat.
+`--starting-workers` applies to all four forces. `--starting-roads 0` removes
+all four initial neutral road units without changing road construction rules;
+its default of 1 retains the original match opening and is the only setting
+for other scenarios. `--gold` and `--wood` remain explicit overrides; all
+existing fixture defaults and setup remain unchanged.
+
+In **collect**, the teacher uses live harvest/cargo, supply and legal
+construction state to maintain workers, a farm and barracks, repeatedly train
+footmen/grunts beyond two units, and send idle frontline units against extant
+enemy units/buildings. Ordinary buildings require a road-adjacent footprint;
+when an affordable needed farm or barracks has none, the idle hall may extend
+the road only at a native-legal site, then retry construction. It does not
+seed forces, publish arbitrary cycle-triggered orders, remove Wait, or modify
+the native candidate menu. In **evaluate**, no
+teacher proposal/event hook is installed: the specified v7 checkpoint selects
+actions greedily on the same generated setup. Both paths bind the selected
+seat as local player and end on its non-wall elimination, native zero-opponent
+victory, ordinary draw callback, or cycle timeout. The match report requires
+an observed native receipt for all three starting opponents before accepting
+any terminal result as complete. The recorded
+`match_play.terminal_receipts`, `frontline_spawns`, `owned_combat_damage`,
+each seat's native `end_stats`, and
+per-opponent deposits/construction/spawns/position changes are observed
+receipts, not synthetic capability proofs. `initial_context` records the four
+actual starting rosters/resources, forest count and mine inventory, with each
+map-configured AI type distinguished from measured opponent effects. For
+collection, `collection.requested_opponent_ai_type` records the CLI selection
+(`classic` or `passive`); neither field asserts actual opponent activity. Its
+`starting_roster` records requested workers/neutral roads per force, observed
+workers/halls/other forces and neutral road positions; mismatched native
+openings make the match incomplete. Roads are neutral units, not owned by a
+starting force. The 257 capability keys are unchanged. Only
+accepted-teacher → native-publication → actual-effect checks admit
+demonstrations; a train/attack proposal or a terminal outcome alone cannot
+promote a training row. Attack and attack-ground proof requires an observed
+native attack order followed by local-actor damage before the next accepted
+native publication for that actor, even when the next attack reissues the
+same target. A rejected publication does not end the current attack's proof
+window. Re-promotion applies this attribution to original immutable
+observations; it does not change model decisions or the native match.
+
+For a fresh passive-opponent **training** match (not a heldout evaluation),
+choose a new private output path and an unused collection checkpoint:
+
+```sh
+HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" python3 curriculum.py collect \
+  --scenario match --opponent-ai passive --race human --seat 0 --seed 5601 \
+  --size 128 --starting-workers 5 --starting-roads 0 \
+  --gold 2000 --wood 1000 --cycles 24000 --prefix-cycles 0 \
+  --runtime "$PRIVATE_RUNTIME" --checkpoint "$PRIVATE_CHECKPOINT_855994" \
+  --engine "$PRIVATE_ENGINE" --binary "$PRIVATE_AI_BINARY" \
+  --output "$NORMAL_ROOT/passive-human-seat0-seed5601"
+```
+
+For training-only recovery on an independently generated match, optionally add
+`--prefix-cycles N` to **collect --scenario match** (integer `0 <= N < --cycles`;
+default `0` retains the teacher-only collector). A positive threshold runs the
+specified checkpoint through ordinary synchronous, read-only greedy model
+inference until the first actor root at or after native cycle `N`. If the model
+has a staged actor/action/target/coordinate selection in progress, it completes
+that plan first; no staged selection, pending reply, native world resource,
+terrain, unit or order is reset at takeover. The existing teacher then starts
+at that root, possibly in the *same* native cycle. This is a recovery-state
+training collector, **not** learned-policy evaluation: its native terminal
+outcome includes both model and teacher play, and teacher-selected orders
+must never be reported as actions the learned policy selected.
+
+For example, with an independently generated map and frozen private checkpoint:
+
+```sh
+HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" python3 curriculum.py collect \
+  --scenario match --race orc --seat 1 --seed 5406 \
+  --size 128 --starting-workers 5 --starting-roads 0 --cycles 24000 \
+  --prefix-cycles 320 \
+  --runtime "$PRIVATE_RUNTIME" --checkpoint "$PRIVATE_V7" \
+  --engine "$PRIVATE_ENGINE" --binary "$PRIVATE_AI_BINARY" \
+  --output "$NORMAL_ROOT/prefix-orc-seat1-seed5406-cycle320"
+```
+
+Choose a new output directory and a threshold with time left for native
+teacher effects. The `collection` report records actual valid model-step
+receipts, the actor-root/pending-free handoff's event index, cycle, player and
+origin, physical checkpoint SHA-256 before/after, actual native outcome and
+the precise failure reason. `model_identity.checkpoint_used_for_inference`
+reports actual valid model steps even when an early terminal or missing handoff
+invalidates collection. An unreadable checkpoint, model unavailable, no valid
+model step, missing/duplicate handoff, early terminal, failed greedy/terminal
+model receipts, changed checkpoint or no post-handoff native-effect-backed
+teacher chain cannot yield a successful hybrid corpus. Promotion excludes all
+pre-handoff model actions/effects and mixed-stage teacher chains by event order,
+not by excluding the entire handoff cycle. Prefix rows never become expert
+labels. Re-promotion retains the same handoff boundary; `evaluate` remains
+pure greedy model play and `--prefix-cycles 0` remains teacher-only.
+
+Use **private** HOME, runtime, checkpoint and output paths. The extracted
+runtime must not contain `heldout`, `goldrush`, or
+`4-middle-ground-ai-observer` in its path for collect. Do not use any
+heldout map, layout, saved state or model decision for training. Keep each
+new match run apart from the complete capability corpus and do not overwrite
+the existing 257-fixture reports. The command matrix below balances two
+races and all four seats with independent layout/Lua seeds:
+
+| Race | Seat | Seed |
+| --- | ---: | ---: |
+| human | 0 | 5301 |
+| human | 1 | 5302 |
+| human | 2 | 5303 |
+| human | 3 | 5304 |
+| orc | 0 | 5305 |
+| orc | 1 | 5306 |
+| orc | 2 | 5307 |
+| orc | 3 | 5308 |
+
+From `scripts/ai/war1gus`, with all environment variables pointing to
+existing private paths and `$MATCH_ROOT` a new private directory:
+
+```sh
+: "${PRIVATE_HOME:?private HOME required}"
+: "${PRIVATE_RUNTIME:?non-heldout extracted data required}"
+: "${PRIVATE_ENGINE:?native Stratagus binary required}"
+: "${PRIVATE_AI_BINARY:?compiled War1gusAI binary required}"
+: "${PRIVATE_V7:?private compatible collection identity checkpoint required}"
+: "${MATCH_EVAL_V7:?private checkpoint for independent greedy evaluation required}"
+: "${MATCH_ROOT:?new private output directory required}"
+for mode in collect evaluate; do
+  for row in 'human 0 5301' 'human 1 5302' 'human 2 5303' 'human 3 5304' \
+             'orc 0 5305' 'orc 1 5306' 'orc 2 5307' 'orc 3 5308'; do
+    set -- $row
+    race=$1 seat=$2 seed=$3
+    checkpoint=$PRIVATE_V7
+    if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V7; fi
+    HOME="$PRIVATE_HOME" python3 curriculum.py "$mode" \
+      --scenario match --race "$race" --seat "$seat" --seed "$seed" \
+      --size 64 --starting-workers 3 --cycles 24000 \
+      --runtime "$PRIVATE_RUNTIME" --checkpoint "$checkpoint" \
+      --engine "$PRIVATE_ENGINE" --binary "$PRIVATE_AI_BINARY" \
+      --output "$MATCH_ROOT/$mode-$race-seat$seat-seed$seed"
+  done
+done
+```
+
+For a separate, independently generated 128-tile **five-worker, no-initial-road**
+opening distribution, first smoke the human seat 0 and orc seat 1 commands,
+then collect the remaining six only if the four initial worker rosters and
+zero road units are observed, both teacher and native opponents construct
+roads and military, and actual combat effects appear. Do not use protected
+heldout layouts or states. The default three-worker, 64-tile, one-road recipe
+above remains unchanged. With a new `$NORMAL_ROOT` under private HOME:
+
+| Race | Seat | Independent seed |
+| --- | ---: | ---: |
+| human | 0 | 5401 |
+| human | 1 | 5402 |
+| human | 2 | 5403 |
+| human | 3 | 5404 |
+| orc | 0 | 5405 |
+| orc | 1 | 5406 |
+| orc | 2 | 5407 |
+| orc | 3 | 5408 |
+
+```sh
+: "${NORMAL_ROOT:?new private output directory required}"
+for mode in collect evaluate; do
+  for row in 'human 0 5401' 'human 1 5402' 'human 2 5403' 'human 3 5404' \
+             'orc 0 5405' 'orc 1 5406' 'orc 2 5407' 'orc 3 5408'; do
+    set -- $row
+    race=$1 seat=$2 seed=$3
+    checkpoint=$PRIVATE_V7
+    if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V7; fi
+    HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" python3 curriculum.py "$mode" \
+      --scenario match --race "$race" --seat "$seat" --seed "$seed" \
+      --size 128 --starting-workers 5 --starting-roads 0 --cycles 24000 \
+      --runtime "$PRIVATE_RUNTIME" --checkpoint "$checkpoint" \
+      --engine "$PRIVATE_ENGINE" --binary "$PRIVATE_AI_BINARY" \
+      --output "$NORMAL_ROOT/$mode-$race-seat$seat-seed$seed"
+  done
+done
+```
+
+The larger map may lengthen travel even though mines and woods are nearby;
+24,000 native cycles are an initial horizon supported by observed 64-tile
+frontline spawning and damage at roughly cycles 5,300–6,200, not a guarantee
+of combat or victory on 128 tiles. Extend based on native effect receipts if
+needed, never wall-clock runtime. Greedy evaluation remains teacher-free and
+must use a separately chosen checkpoint; its receipts and the 257-key
+capability proof remain separate from teacher collection.
+
+`--cycles 24000` is a **native-cycle horizon**, not a wall-clock target:
+at the engine's nominal 30 game cycles/second this is about 13⅓ minutes
+of simulated game time. It is not a promise of a win or of 13⅓ minutes
+of real execution; the driver separately enforces a 1200-second launcher
+deadline. Confirm a teacher smoke has completed, with genuine
+`unit_spawn_effect` for footmen/grunts and (for combat claims)
+`execution_damage`/enemy effects before scaling to eight runs. If 24000
+cycles cannot expose sustained combat, choose a longer horizon from measured
+gameplay rather than claiming a no-damage timeout succeeded. A timeout is
+recorded as a timeout, never a win.
+Inspect `engine.stdout`/`capabilities.result.json` and native
+publication/job/order/damage receipts per run; `match_play` is a summary, not
+a replacement for the causal proof in the events.
+
+The collection teacher completes a pending train/build/summon trial only from
+the matching native producer/caster, product, owner, and (for spells) cast
+receipt. A new unit can replace one that died before the next observation:
+`command_effect.before` and `.after` report actual live counts and may therefore
+be equal or lower despite a linked `unit_spawn_effect`. This releases the
+producer without mistaking a different producer's unit for the pending job.
+Missing an effect until `effect-timeout` retires that trial but does not
+permanently blacklist the actor/product; the next attempt still requires the
+ordinary native legality preflight. Rejected native publications and
+structurally invalid construction sites retain their existing rejection gates.
+
+Teacher collection is **not learned gameplay**. To compare actual improvement,
+fit a *fresh destination* v7 checkpoint using completed effect-backed state5
+rows (retaining the original corpus and reports), then run the same eight
+`evaluate` settings for baseline and trained checkpoints in different output
+directories. Compare wins versus native opponents, combat receipts, sustained
+economy/production, and losses/timeouts per race/seat; retain the original
+257-key capability evaluation separately. Limitations: the generated open
+forest battlefield and native-opponent mix do not stand in for arbitrary maps
+or humans; teacher world queries are more privileged than packed model state5
+observations, so copied demonstrations need not generalize; an attack command
+does not imply damage or victory; no match run proves complete capability
+coverage. The protected heldout observer remains evaluation-only.
+
+### Native saved-game cancellation and corpus re-promotion
+
+Use a private extracted runtime, a private v7 checkpoint, and fresh result
+directories for each run. Runtime overlay copies current source files but
+excludes the installed `scripts/ai/war1gus` package: installed Julia bundles
+and checkpoints are not copied. Supply the selected policy executable explicitly
+with `--binary`; it remains outside the overlay. The same checkpoint can be
+supplied to both modes; collection records its digest for audit but its
+`model_identity` explicitly reports `selection: teacher` and
+`checkpoint_used_for_inference: false`. Collection is **not** evidence that the
+checkpoint learned cancellations.
+
+```sh
+: "${AI_ROOT:?Set AI_ROOT to scripts/ai/war1gus}"
+: "${PRIVATE_RUNTIME:?Set PRIVATE_RUNTIME to a private extracted War1gus data directory}"
+: "${PRIVATE_V7:?Set PRIVATE_V7 to a private v7 checkpoint}"
+: "${PRIVATE_ENGINE:?Set PRIVATE_ENGINE to the native Stratagus executable}"
+: "${PRIVATE_AI_BINARY:?Set PRIVATE_AI_BINARY to the War1gusAI executable}"
+: "${PROOF_ROOT:?Set PROOF_ROOT to a private directory for new runs}"
+python3 "$AI_ROOT/curriculum.py" collect --scenario cancellation \
+  --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
+  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/human-collect"
+python3 "$AI_ROOT/curriculum.py" evaluate --scenario cancellation \
+  --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
+  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/human-evaluate"
+
+```
+
+Repeat collection for orc with a distinct output directory and `--race orc`;
+use fresh paths for every run. The cancellation scenario starts a bounded native
+preparation process using the teacher, pays for and advances active construction,
+training, and research jobs, then saves them with the engine. A fresh process
+invokes `StartSavedGame`; its `GameStarting` hook runs after native state
+restoration, reinstalls the observer, and checks the player, actor slots,
+resources, and worker containment against preparation. The budget is relative
+to restored `GameCycle`, not cycle zero. Evaluate removes teacher hooks and
+scripted publications before greedy checkpoint inference.
+
+Strict collection proof ties each accepted publication to a native executed
+`AiBatch` with matching player, sequence, actor, and verb, and to the actual
+refund receipt for its job. It neither assumes fixed network lag nor credits
+an unexecuted duplicate publication. Native human seed 4281 and orc seed 4282
+teacher roundtrips passed: each had three cancellations, one publication and
+one executed batch per cancellation, and six training rows (two staged
+decisions per command). These establish the native teacher collection path,
+not learned capability or use of all actions by the model. Only effect-linked
+model publications in a model-only evaluation could establish learned
+cancellation execution.
+
+Re-score existing completed collection logs without overwriting the original
+reports or demonstrations:
+
+```sh
+python3 "$AI_ROOT/curriculum.py" repromote \
+  --reports "$PROOF_ROOT/human-collect/capabilities.result.json" \
+            "$PROOF_ROOT/orc-collect/capabilities.result.json" \
+  --output "$PROOF_ROOT/repromoted"
+```
+
+`repromote` requires distinct original run directories and a new output
+directory; it writes independently promoted demonstrations and source hashes.
+For native cancellation collections, re-promotion reuses the archived
+`native_preparation.ready` and `native_execution.batches` receipts; missing or
+incomplete cancellation context is rejected rather than inferred from refund
+events alone. An executed batch must still match its publication and refund.
+Research promotion requires an exact changed-`Allow` completion snapshot
+attributed to the original actor/job **before** a successor publication; the
+later periodic capability snapshot alone cannot assign the successor's
+research to the earlier teacher decision. Completion still needs an actual
+matching unit-stat change or a strict spell-unlock witness. Re-promotion
+cannot turn teacher demonstrations into model success. Full-capability
+coverage and improved learned gameplay remain unproved acceptance conditions;
+evaluate the same checkpoint on held-out outcome and capability tests rather
+than counting teacher effects.
+
+Model-only **evaluation** can attribute a later 128-cycle `Allow=A→R`
+snapshot to an earlier research publication when the original producer
+entered research and visibly exited to idle before its next, different job.
+The completed job must retain its actor identity and ownership, have no
+executed cancellation or replacement, and have no unresolved competing
+publication for the same upgrade before the snapshot. A prior attempt with
+an observed research entry and matching native cancellation receipt does not
+block a later retry.
+Its original publication still
+needs the matching unit-stat change or unchanged-precondition spell-unlock
+witness. This does not relax the exact-completion rule for teacher promotion,
+nor credit initial `Allow=R` setup, catalog availability, or a queued order.
+
+For the model-only spell-unlock witness, evaluation records every eligible
+caster/target pair while the upgrade is still `Allow=A`: an owned idle,
+full-mana caster and an eligible nonbuilding unit target (or the caster's
+position for position spells). An alternative pair qualifies only if its own
+native publication preflight was false before `A→R`, then true afterward
+with the same actor, target, and unchanged preconditions, mana, health,
+execution count, and diagnostic-drop count. No actor or target is discovered
+after unlock. This witness supplements, never replaces, the original
+research actor's publication, native job entry, and exit evidence above.
+
+### Focused native magic and owned controls
+
+For a focused magic fixture, pass `--scenario magic --magic-spell SPELL`
+with optional `--magic-preference manual|auto` (default `manual`) and
+`--magic-actor UNIT` (for example `unit-medivh` for hero summons). The `auto`
+preference requires a native `cast-auto` capability and invokes native
+automatic target selection once; it is not a persistent autocast toggle.
+Focused automatic-spell effects have been verified through native execution
+and matching effect receipts, including invisibility on an ordinary allied
+land unit using its AI-cast override and ordinary Lua ally flags (the old
+air-unit-only exclusion no longer applies). This verifies fixture/native
+execution, not learned spell selection or held-out gameplay improvement.
+
+For a particular owned order use `--scenario control --control-key KEY`, where
+`KEY` exactly matches an `owned_actor` key in the selected race's capability
+roster; this flag is required only with `control`, and cross-race or unknown
+keys are rejected. For example, collect and independently evaluate a human
+trained actor's move opportunity with private paths:
+
+```sh
+python3 "$AI_ROOT/curriculum.py" collect --scenario control \
+  --control-key human:owned-trained:unit-footman:move \
+  --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
+  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/footman-control-collect"
+python3 "$AI_ROOT/curriculum.py" evaluate --scenario control \
+  --control-key human:owned-trained:unit-footman:move \
+  --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
+  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/footman-control-evaluate"
+```
+
+Control preparation runs without a model server, makes a native save, then
+restores that same opportunity for both collection and greedy read-only model
+evaluation. Initially owned trained/hero roster actors are setup units:
+`owned-trained` is a roster category, **not** proof they were produced.
+Actual training and summoning have separate capability keys. Summoned actors
+instead require a real paid native spell during preparation; the caster's
+current mana is explicitly set to its native maximum and its requisite
+`Allow=R` is installed before casting. For the orc owned `unit-the-dead`
+move/stop controls, the map kills an enemy footman at the caster's actual
+native cast target to provide a real corpse for `spell-raise-dead`; it never
+spawns the owned summon as an initial unit. Neither natural mana regeneration
+nor a learned summon is implied. Stop opportunities begin in an executed Move
+order, or StandGround for immobile wounded Lothar. Preparation retains a
+ready receipt, native save plus SHA-256, and preparation/engine logs; the
+temporary runtime overlay and its replay data are removed after the run.
+On restore, actor and order must match the receipt. Focused teacher
+publications require native execution and matching effects for promotion;
+focused Wait and selected-index-zero labels are discarded rather than made
+negative examples. The full action menus and ordinary autoattack behavior
+remain unchanged. Evaluation has no teacher commands after restore and
+queries the selected greedy checkpoint; neither this fixture nor a promoted
+teacher corpus demonstrates complete trained capability coverage.
+Prepared-control evaluation also requires a model `end` request at the native
+action sequence, terminal reward decomposition, read-only `episode_finalized`,
+and `server_stop`; native timeout and exit status alone cannot prove that
+terminal inference was recorded. The model child drains and closes its JSONL
+writer before exit; `engine.model.jsonl` is written directly, not copied from
+the temporary runtime.
 
 ## Julia tests
 
@@ -200,12 +726,20 @@ the rebuilt engine executable and `STRATAGUS_INCLUDE_DIR` pointing to
 `"$WAR1GUS_ROOT/stratagus/gameheaders"`. An existing launcher can otherwise keep
 using an older installed engine even after the local engine is rebuilt.
 
+Native pending instant typed unit-mode save/load behavior also requires the
+updated engine; rebuilding the Julia policy binary alone cannot supply it.
+
 The full build and `build.sh War1gus` refresh source-owned Lua scripts and maps
 in the extracted data directory after installation. Set `WAR1GUS_DATA_DIR` to
 override the default `$XDG_DATA_HOME/stratagus/data.War1gus` (or
 `~/.local/share/stratagus/data.War1gus`); builds skip this step if extraction
 has not yet created `war1data`. Generated configuration, extracted Warcraft
 assets, and training state are not replaced.
+For isolated native invocations, resolve the engine, runtime (`-d`), startup
+script, AI binary, and checkpoint to absolute paths before changing the
+engine's working directory to the War1gus root. Stratagus resolves native
+resources relative to its current directory before processing `-d`; an
+absolute `-d` alone does not repair a launch from an unrelated cwd.
 
 Launch the game from its root so the Lua integration can resolve the submodule
 binary:
@@ -566,10 +1100,11 @@ serialization also stays outside that lock; shutdown closes queue admission
 before draining accepted events.
 
 Full `training_sample` records are diagnostics, not a training-data format.
-PPO trains from bounded in-memory trajectory batches; exactly one update may be
-in flight, rather than a general producer-consumer trajectory queue. Checkpoints
-persist PPO state, including the final worker-published policy during orderly
-shutdown; JSONL logs are not replayed for training.
+Separate opt-in `war1gus-ai.demonstration` events carry packed state and
+selected catalog index for the explicit offline fitter. PPO still trains from
+bounded in-memory trajectory batches; exactly one update may be in flight.
+Online checkpoints persist PPO state; ordinary gameplay JSONL logs are not
+replayed automatically for training.
 
 For coordinator runs, live files are under that invocation's run directory:
 

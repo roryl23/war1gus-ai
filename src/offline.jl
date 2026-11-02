@@ -1,0 +1,385 @@
+# These entry points are explicit offline tools, never called by gameplay inference.
+function _migrate_checkpoint_payload!(
+ source::AbstractString, destination::AbstractString, payload, source_version::Int;
+ seed::Integer=DEFAULT_RANDOM_SEED,
+)
+ payload isa NamedTuple || throw(ArgumentError("legacy checkpoint must be a named tuple"))
+ required = (:version, :protocol_version, :header_words, :entity_words, :candidate_words,
+  :max_candidates, :catalog_version, :reward_version, :policy_version, :ppo_version,
+  :algorithm, :update_count, :model_state, :optimizer_state)
+ source_version != 4 && (required = (required..., :candidate_features))
+ source_version == 6 && (required = (required..., :entity_features))
+ all(key -> hasproperty(payload, key), required) ||
+  throw(ArgumentError("incomplete v$source_version checkpoint metadata"))
+ compatible = if source_version == 4
+  payload.version == 4 && payload.protocol_version == 3 && payload.header_words == 22 &&
+   payload.entity_words == 14 && payload.candidate_words == 12 &&
+   payload.max_candidates == MAX_CANDIDATES && payload.catalog_version in 4:9 &&
+   payload.reward_version in (3, 4) && payload.policy_version == 3 &&
+   payload.ppo_version == PPO_VERSION && payload.algorithm == PPO_ALGORITHM
+ elseif source_version == 5
+  payload.version == 5 && payload.protocol_version == 3 && payload.header_words == 22 &&
+   payload.entity_words == 14 && payload.candidate_words == 12 &&
+   payload.candidate_features == 90 && payload.max_candidates == MAX_CANDIDATES &&
+   payload.catalog_version == 10 && payload.reward_version == 4 &&
+   payload.policy_version == 4 && payload.ppo_version == PPO_VERSION &&
+   payload.algorithm == PPO_ALGORITHM
+ else
+  payload.version == 6 && payload.protocol_version == 4 && payload.header_words == 22 &&
+   payload.entity_words == 19 && payload.entity_features == 52 &&
+   payload.candidate_words == 12 && payload.candidate_features == 90 &&
+   payload.max_candidates == MAX_CANDIDATES && payload.catalog_version == 10 &&
+   payload.reward_version == 4 && payload.policy_version == 4 &&
+   payload.ppo_version == PPO_VERSION && payload.algorithm == PPO_ALGORITHM
+ end
+ compatible && payload.update_count isa Integer && payload.update_count >= 0 ||
+  throw(ArgumentError("source checkpoint is not a compatible v$source_version policy"))
+
+ policy = create_policy(; seed)
+ legacy_entity_features = source_version == 6 ? 52 : 14
+ legacy_candidate_features = source_version == 4 ? 12 : 90
+ legacy = AiPolicy(policy.header_encoder, Dense(legacy_entity_features => EMBED_DIM, tanh),
+  Dense(legacy_candidate_features => EMBED_DIM, tanh), policy.score_head, policy.value_head)
+ try
+  Flux.loadmodel!(legacy, payload.model_state)
+ catch error
+  throw(ArgumentError("legacy model shape is incompatible: $(sprint(showerror, error))"))
+ end
+ if source_version != 4
+  _optimizer_shapes_match(payload.optimizer_state, Flux.setup(_ppo_optimizer(), legacy)) ||
+   throw(ArgumentError("legacy optimizer state shape is incompatible"))
+ end
+
+ # Import old columns by their former meanings, never by a matching matrix shape.
+ # v4/v5 first expand into the v6 feature layout; v6 then discards numeric IDs,
+ # the changed goal ordinal, and the obsolete goal context before adding v7 inputs.
+ old_entity = zeros(Float32, EMBED_DIM, 52)
+ old_candidate = zeros(Float32, EMBED_DIM, 90)
+ old_entity[:, 1:legacy_entity_features] .= legacy.entity_encoder.weight
+ old_candidate[:, 1:legacy_candidate_features] .= legacy.candidate_encoder.weight
+ policy.entity_encoder.weight[:, 1:47] .= old_entity[:, 2:48]
+ policy.entity_encoder.weight[:, 48] .= 0.0f0
+ policy.entity_encoder.weight[:, 49:51] .= old_entity[:, 50:52]
+ policy.entity_encoder.weight[:, 52:64] .= 0.0f0
+ policy.entity_encoder.bias .= legacy.entity_encoder.bias
+ policy.candidate_encoder.weight[:, 1] .= old_candidate[:, 1]
+ policy.candidate_encoder.weight[:, 2:88] .= old_candidate[:, 4:90]
+ policy.candidate_encoder.weight[:, 89:end] .= 0.0f0
+ policy.candidate_encoder.bias .= legacy.candidate_encoder.bias
+
+ # Adam's moments index the old columns; a shape-compatible state is still wrong.
+ optimizer = Flux.setup(_ppo_optimizer(), policy)
+ previous = hasproperty(payload, :migration_source) ? payload.migration_source : nothing
+ save_policy_checkpoint!(destination, policy, optimizer, payload.update_count;
+  migration_source=(version=source_version, source=abspath(source),
+   catalog_version=Int(payload.catalog_version), reward_version=Int(payload.reward_version),
+   policy_version=Int(payload.policy_version), update_count=Int(payload.update_count),
+   inference_parity=false,
+   feature_semantics="legacy numeric entity slot and candidate actor/target references, changed goal ordinal discarded; semantic goal and verb-mask weights initialized to zero",
+   previous_migration_source=previous))
+ return (source_version=source_version, source_update_count=Int(payload.update_count),
+  inference_parity=false, destination=destination)
+end
+
+function _migrate_checkpoint!(source::AbstractString, destination::AbstractString;
+ source_version::Union{Nothing,Int}=nothing, seed::Integer=DEFAULT_RANDOM_SEED,
+)
+ isfile(source) || throw(ArgumentError("source checkpoint does not exist: $source"))
+ ispath(destination) && throw(ArgumentError("migration output already exists: $destination"))
+ payload = open(deserialize, source)
+ payload isa NamedTuple && hasproperty(payload, :version) ||
+  throw(ArgumentError("legacy checkpoint must include a version"))
+ version = payload.version
+ version in (4, 5, 6) && (isnothing(source_version) || version == source_version) ||
+  throw(ArgumentError("source checkpoint is not a compatible v$(isnothing(source_version) ? "4, v5, or v6" : source_version) policy"))
+ return _migrate_checkpoint_payload!(source, destination, payload, Int(version); seed)
+end
+
+migrate_checkpoint!(source::AbstractString, destination::AbstractString; seed::Integer=DEFAULT_RANDOM_SEED) =
+ _migrate_checkpoint!(source, destination; seed)
+
+migrate_v4_checkpoint!(source::AbstractString, destination::AbstractString; seed::Integer=DEFAULT_RANDOM_SEED) =
+ _migrate_checkpoint!(source, destination; source_version=4, seed)
+
+migrate_v5_checkpoint!(source::AbstractString, destination::AbstractString; seed::Integer=DEFAULT_RANDOM_SEED) =
+ _migrate_checkpoint!(source, destination; source_version=5, seed)
+
+migrate_v6_checkpoint!(source::AbstractString, destination::AbstractString; seed::Integer=DEFAULT_RANDOM_SEED) =
+ _migrate_checkpoint!(source, destination; source_version=6, seed)
+
+# The coordinator's complete stdlib-only JSON parser also reads offline labels.
+# Only top-level `state` and `selected` are authoritative; nested command
+# metadata helps balance samples across every stage of the same command.
+function _command_identity(value)
+ if value isa AbstractDict
+  return "{" * join((repr(key) * ":" * _command_identity(value[key])
+                     for key in sort!(collect(keys(value)))), ",") * "}"
+ elseif value isa AbstractVector
+  return "[" * join((_command_identity(item) for item in value), ",") * "]"
+ end
+ output = IOBuffer()
+ _json_value!(output, value)
+ return String(take!(output))
+end
+
+# Group production by its product and spells by spell ID, but never by unit
+# slot, map coordinate or target slot: those would make repeated roads and
+# harvesting clicks look like distinct commands to the sampler.
+function _command_product(verb::AbstractString, argument)
+ key = if verb == "build-at" || verb in ("train", "upgrade-to")
+  "type"
+ elseif verb == "research"
+  "type"
+ elseif startswith(verb, "cast-")
+  "spell"
+ elseif verb == "unit-mode"
+  "mode"
+ else
+  return ""
+ end
+ product = argument isa AbstractDict ? get(argument, key, nothing) : argument
+ product isa AbstractString || return ""
+ return _command_identity(product)
+end
+
+function _demonstration_record(line::AbstractString, line_number::Int)
+ event = try
+  parse_json_object(line)
+ catch error
+  throw(ArgumentError("invalid JSONL event on line $line_number: $(sprint(showerror, error))"))
+ end
+ get(event, "type", nothing) == "war1gus-ai.demonstration" || return nothing
+ raw = get(event, "state", nothing)
+ raw isa AbstractVector && all(word -> word isa Integer && !(word isa Bool) &&
+                                        0 <= word <= typemax(UInt32), raw) ||
+  throw(ArgumentError("demonstration line $line_number has no valid packed UInt32 state"))
+ selected = get(event, "selected", nothing)
+ selected isa Integer && !(selected isa Bool) ||
+  throw(ArgumentError("demonstration line $line_number has no selected integer index"))
+ state = parse_state(UInt32[UInt32(word) for word in raw])
+ 0 <= selected < length(state.candidates) ||
+  throw(ArgumentError("demonstration line $line_number selects outside its authoritative catalog"))
+ command = get(event, "command", nothing)
+ command === nothing || command isa AbstractDict ||
+  throw(ArgumentError("demonstration line $line_number has an invalid command"))
+ verb = command === nothing ? "" : get(command, "verb", "")
+ verb isa AbstractString ||
+  throw(ArgumentError("demonstration line $line_number has an invalid command verb"))
+ argument = command === nothing ? nothing : get(command, "argument", nothing)
+ identity = isempty(verb) ? "" : _command_product(verb, argument)
+ stage = get(event, "stage", nothing)
+ if !(stage isa AbstractString)
+  candidates = state.candidates
+  kind = length(candidates) > 1 ? candidate_kind(candidates[2]) :
+         candidate_kind(candidates[selected+1])
+  stage = 13 <= kind <= 17 ? ("actor", "action", "entity", "x", "y")[kind-12] :
+          kind == 0 && selected == 0 ? "actor" : candidate_name(kind)
+ end
+ return (observation=state, selected=Int(selected), stage=String(stage),
+  command_verb=String(verb), command_identity=identity)
+end
+
+function read_demonstrations(path::AbstractString)
+ samples = NamedTuple{(:observation, :selected, :stage, :command_verb, :command_identity),
+  Tuple{StateObservation,Int,String,String,String}}[]
+ open(path) do io
+  for (index, line) in enumerate(eachline(io))
+   sample = _demonstration_record(line, index)
+   if !isnothing(sample)
+    push!(samples, sample)
+   end
+  end
+ end
+ isempty(samples) && throw(ArgumentError("no war1gus-ai.demonstration records in $path"))
+ return samples
+end
+
+function _demonstration_batch(samples, indices)
+ steps = TrajectoryStep[TrajectoryStep(samples[index].observation, samples[index].selected,
+  0.0f0, 0.0f0, 0.0f0, false, UInt32(0)) for index in indices]
+ return _pack_ppo_batch(steps, Float32[], Float32[])
+end
+
+function _supervised_loss(policy::AiPolicy, batch::PpoBatch)
+ scores = _packed_forward(policy, batch; actor_only=true)
+ # Each full, variable-sized candidate catalog has its own normalizer. No
+ # exploration floor, PPO ratio, bootstrap target, or scripted inference path.
+ return sum((Flux.NNlib.logsumexp(@view scores[batch.candidate_offsets[index]:batch.candidate_offsets[index+1]-1]) -
+             scores[batch.actions[index]]) for index in eachindex(batch.actions)) / Float32(length(batch.actions))
+end
+
+function _demonstration_metrics(policy, samples; batch_size::Int=32)
+ total_loss = 0.0
+ correct = 0
+ for start in 1:batch_size:length(samples)
+  indices = start:min(start + batch_size - 1, length(samples))
+  batch = _demonstration_batch(samples, indices)
+  scores = _packed_forward(policy, batch; actor_only=true)
+  for i in eachindex(batch.actions)
+   segment = @view scores[batch.candidate_offsets[i]:batch.candidate_offsets[i+1]-1]
+   total_loss += Float64(Flux.NNlib.logsumexp(segment) - scores[batch.actions[i]])
+   correct += argmax(segment) + batch.candidate_offsets[i] - 1 == batch.actions[i]
+  end
+ end
+ return (loss=total_loss / length(samples), accuracy=correct / length(samples))
+end
+
+# Full referenced entity type hashes distinguish rare actor capabilities without
+# treating physical slots, entity ordinals, or target coordinates as strata.
+const DemonstrationStratum = Tuple{String,String,String,Union{Nothing,UInt32}}
+
+function _demonstration_actor_type(sample)::Union{Nothing,UInt32}
+ sample.stage == "actor" && sample.selected == 0 && return nothing
+ entities = sample.observation.entities
+ candidates = sample.observation.candidates
+ actor = candidate_actor(candidates[sample.selected+1])
+ if 1 <= actor <= length(entities)
+  return entities[actor].words[2]
+ end
+ # A downstream choice can omit its actor reference. Attribute it only when
+ # every offered actor reference identifies the same entity.
+ sole_actor = 0
+ for candidate in candidates
+  actor = candidate_actor(candidate)
+  1 <= actor <= length(entities) || continue
+  if sole_actor != 0 && sole_actor != actor
+   return nothing
+  end
+  sole_actor = actor
+ end
+ return sole_actor == 0 ? nothing : entities[sole_actor].words[2]
+end
+
+function _demonstration_stratum(sample)::DemonstrationStratum
+ if sample.stage == "actor" && sample.selected == 0
+  return ("actor", "", "", nothing)
+ end
+ candidate = sample.observation.candidates[sample.selected+1]
+ verb = isempty(sample.command_verb) ? string(candidate.words[8]) : sample.command_verb
+ return (sample.stage, verb, sample.command_identity, _demonstration_actor_type(sample))
+end
+
+# Reserve one training row in every semantic stratum, including singleton
+# capabilities, while assigning roughly the requested overall heldout share.
+function _demonstration_partition(samples, rng::AbstractRNG, fraction::Float64)
+ strata = Dict{DemonstrationStratum,Vector{Int}}()
+ for index in randperm(rng, length(samples))
+  push!(get!(() -> Int[], strata, _demonstration_stratum(samples[index])), index)
+ end
+ keys_sorted = sort!(collect(keys(strata)); by=key ->
+  (key[1], key[2], key[3], isnothing(key[4]) ? -1 : Int(key[4])))
+ capacity = sum(length(strata[key]) - 1 for key in keys_sorted)
+ capacity > 0 || throw(ArgumentError("offline fit requires a repeated semantic stratum for heldout evaluation"))
+ target = min(clamp(round(Int, length(samples) * fraction), 1, length(samples) - 1), capacity)
+ quotas = Dict(key => min(length(strata[key]) - 1, floor(Int, length(strata[key]) * fraction))
+               for key in keys_sorted)
+ remaining = target - sum(values(quotas))
+ available = [key for key in keys_sorted if quotas[key] < length(strata[key]) - 1]
+ while remaining > 0
+  key = rand(rng, available)
+  quotas[key] += 1
+  if quotas[key] == length(strata[key]) - 1
+   deleteat!(available, findfirst(isequal(key), available))
+  end
+  remaining -= 1
+ end
+ validation_indices = Int[]
+ training_indices = Int[]
+ for key in keys_sorted
+  rows = strata[key]
+  heldout = quotas[key]
+  append!(validation_indices, @view rows[1:heldout])
+  append!(training_indices, @view rows[heldout+1:end])
+ end
+ shuffle!(rng, validation_indices)
+ shuffle!(rng, training_indices)
+ return samples[training_indices], samples[validation_indices]
+end
+
+# Balance stage exposure, then give actor waits and productive commands equal
+# exposure when both occur. Productive choices retain verb, product and actor
+# type strata before choosing a row.
+function _demonstration_sampler(samples)
+ stages = Set{String}()
+ actor_wait = Int[]
+ groups = Dict{String,Dict{String,Dict{String,Dict{Union{Nothing,UInt32},Vector{Int}}}}}()
+ for (index, sample) in enumerate(samples)
+  push!(stages, sample.stage)
+  if sample.stage == "actor" && sample.selected == 0
+   push!(actor_wait, index)
+   continue
+  end
+  stage, verb, product, actor_type = _demonstration_stratum(sample)
+  commands = get!(() -> Dict{String,Dict{String,Dict{Union{Nothing,UInt32},Vector{Int}}}}(),
+   groups, stage)
+  products = get!(() -> Dict{String,Dict{Union{Nothing,UInt32},Vector{Int}}}(), commands, verb)
+  types = get!(() -> Dict{Union{Nothing,UInt32},Vector{Int}}(), products, product)
+  push!(get!(() -> Int[], types, actor_type), index)
+ end
+ stage_keys = sort!(collect(stages))
+ verb_keys = Dict(stage => sort!(collect(keys(commands))) for (stage, commands) in groups)
+ product_keys = Dict((stage, verb) => sort!(collect(keys(products)))
+                     for (stage, commands) in groups for (verb, products) in commands)
+ actor_type_keys = Dict((stage, verb, product) =>
+  sort!(collect(keys(types)); by=actor_type -> isnothing(actor_type) ? -1 : Int(actor_type))
+                        for (stage, commands) in groups for (verb, products) in commands for (product, types) in products)
+ return (; groups, stage_keys, verb_keys, product_keys, actor_type_keys, actor_wait)
+end
+
+@inline function _sample_product_command(sampler, rng::AbstractRNG, stage::String)::Int
+ verb = rand(rng, sampler.verb_keys[stage])
+ product = rand(rng, sampler.product_keys[(stage, verb)])
+ actor_type = rand(rng, sampler.actor_type_keys[(stage, verb, product)])
+ return rand(rng, sampler.groups[stage][verb][product][actor_type])
+end
+
+function _sample_demonstrations(sampler, rng::AbstractRNG, count::Int)::Vector{Int}
+ sampled = Vector{Int}(undef, count)
+ for index in eachindex(sampled)
+  stage = rand(rng, sampler.stage_keys)
+  sampled[index] = stage == "actor" && !isempty(sampler.actor_wait) &&
+                   (!haskey(sampler.groups, "actor") || rand(rng, Bool)) ?
+                   rand(rng, sampler.actor_wait) : _sample_product_command(sampler, rng, stage)
+ end
+ return sampled
+end
+
+function fit_demonstrations!(corpus::AbstractString, source::AbstractString, destination::AbstractString;
+ epochs::Int=3, batch_size::Int=32, seed::Integer=DEFAULT_RANDOM_SEED,
+ learning_rate::Float32=1.0f-3, heldout_fraction::Float64=0.1)
+ epochs > 0 && batch_size > 0 && 0 < heldout_fraction < 1 &&
+  isfinite(learning_rate) && learning_rate > 0 || throw(ArgumentError("invalid offline fit options"))
+ isfile(source) || throw(ArgumentError("explicit current-schema source checkpoint is required"))
+ ispath(destination) && throw(ArgumentError("offline fit output already exists: $destination"))
+ source_payload = open(deserialize, source)
+ samples = read_demonstrations(corpus)
+ length(samples) >= 2 || throw(ArgumentError("offline fit requires at least two demonstrations for heldout evaluation"))
+ policy = create_policy(; seed)
+ restored = load_policy_checkpoint!(source, policy, Flux.setup(_ppo_optimizer(), policy))
+ rng = MersenneTwister(seed)
+ training, validation = _demonstration_partition(samples, rng, heldout_fraction)
+ sampler = _demonstration_sampler(training)
+ optimizer = Flux.setup(Flux.Adam(learning_rate), policy)
+ before = _demonstration_metrics(policy, validation; batch_size)
+ history = NamedTuple[]
+ for epoch in 1:epochs
+  sampled = _sample_demonstrations(sampler, rng, length(training))
+  for first_index in 1:batch_size:length(sampled)
+   indices = sampled[first_index:min(first_index + batch_size - 1, length(sampled))]
+   batch = _demonstration_batch(training, indices)
+   result = Flux.withgradient(policy) do p
+    _supervised_loss(p, batch)
+   end
+   isfinite(result.val) || throw(ArgumentError("offline training produced nonfinite loss"))
+   Flux.update!(optimizer, policy, result.grad[1])
+  end
+  push!(history, (epoch=epoch, train=_demonstration_metrics(policy, training; batch_size),
+   heldout=_demonstration_metrics(policy, validation; batch_size)))
+ end
+ # Keep the original PPO update count; supervised epochs are reported separately.
+ save_policy_checkpoint!(destination, policy, Flux.setup(_ppo_optimizer(), policy),
+  restored.update_count; migration_source=hasproperty(source_payload, :migration_source) ?
+                                          source_payload.migration_source : nothing)
+ return (source_update_count=restored.update_count, train_count=length(training),
+  heldout_count=length(validation), before=before, epochs=history, output=destination)
+end

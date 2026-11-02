@@ -1,7 +1,6 @@
 const EVENT_LOGGER_LOCK = ReentrantLock()
 const EVENT_LOGGER_LIFECYCLE_LOCK = ReentrantLock()
 const EVENT_LOGGER = Ref{Any}(nothing)
-const EVENT_LOGGER_SHUTDOWN_TIMEOUT_SECONDS = 1.0
 
 mutable struct EventLogger
   lock::ReentrantLock
@@ -260,7 +259,9 @@ function _stop_event_logger!(logger::EventLogger)::Nothing
     unlock(logger.lock)
   end
   task = logger.task
-  !isnothing(task) && timedwait(() -> istaskdone(task), EVENT_LOGGER_SHUTDOWN_TIMEOUT_SECONDS)
+  # The server's end/finalization events can still be queued after its last reply.
+  # Do not let the process exit until the writer flushes and closes the JSONL.
+  !isnothing(task) && wait(task)
   return nothing
 end
 

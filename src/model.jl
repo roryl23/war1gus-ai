@@ -6,21 +6,23 @@ using Random
 using Serialization
 using Statistics
 
-const STATE_VERSION = UInt32(3)
+const STATE_VERSION = UInt32(5)
 const STATE_HEADER_WORDS = 22
-const ENTITY_WORDS = 14
-const CANDIDATE_WORDS = 12
+const ENTITY_WORDS = 19
+const ENTITY_FEATURE_COUNT = 64
+const CANDIDATE_WORDS = 13
 const MAX_CANDIDATES = 512
 const MAX_STATE_WORDS = 1_048_576
 const MAX_ENTITY_COUNT = div(MAX_STATE_WORDS - STATE_HEADER_WORDS, ENTITY_WORDS)
-const ENTITY_FEATURE_SCALE = div(65_536 - STATE_HEADER_WORDS, ENTITY_WORDS)
 const CANDIDATE_KIND_COUNT = 19
+const CANDIDATE_VERB_COUNT = 27
+const CANDIDATE_FEATURE_COUNT = 10 + CANDIDATE_KIND_COUNT + CANDIDATE_VERB_COUNT + 32 + CANDIDATE_VERB_COUNT
 const EMBED_DIM = 48
 const HIDDEN_DIM = 96
-const CHECKPOINT_VERSION = 4
-const CATALOG_VERSION = 9
+const CHECKPOINT_VERSION = 7
+const CATALOG_VERSION = 10
 const REWARD_VERSION = 4
-const POLICY_VERSION = 3
+const POLICY_VERSION = 5
 const PPO_VERSION = 1
 const DEFAULT_RANDOM_SEED = 0x574131
 const DEFAULT_BATCH_SIZE = 128
@@ -72,9 +74,9 @@ const CANDIDATE_NAMES = (
  "page-choice",
 )
 
-"""Return the stable name for a v3 candidate kind."""
+"""Return the stable name for a v5 candidate kind."""
 function candidate_name(kind::Integer)::String
- 0 <= kind < CANDIDATE_KIND_COUNT || throw(ArgumentError("candidate kind $kind is outside the v3 catalog"))
+ 0 <= kind < CANDIDATE_KIND_COUNT || throw(ArgumentError("candidate kind $kind is outside the v5 catalog"))
  return CANDIDATE_NAMES[Int(kind)+1]
 end
 
@@ -105,9 +107,9 @@ end
         Float32(Int64(word) - 4_294_967_296)
 end
 
-"""Return separately logged shaping components carried in a v3 state header."""
+"""Return separately logged shaping components carried in a v5 state header."""
 function reward_components(state::AbstractVector{<:Integer})
- length(state) >= STATE_HEADER_WORDS || throw(ArgumentError("AI state has $(length(state)) words, shorter than its v3 header"))
+ length(state) >= STATE_HEADER_WORDS || throw(ArgumentError("AI state has $(length(state)) words, shorter than its v5 header"))
  return (
   enemy_progress=_signed_word(UInt32(state[19])),
   own_loss=_signed_word(UInt32(state[20])),
@@ -116,14 +118,14 @@ function reward_components(state::AbstractVector{<:Integer})
  )
 end
 
-"""Validate a complete variable-length v3 state and its authoritative candidate catalog."""
+"""Validate a complete variable-length v5 state and its authoritative candidate catalog."""
 function validate_state(
  state::AbstractVector{<:Integer};
  terminal::Bool=false,
  frame_candidate_count::Union{Nothing,Integer}=nothing,
 )::Nothing
  length(state) >= STATE_HEADER_WORDS ||
-  throw(ArgumentError("AI state has $(length(state)) words, shorter than its v3 header"))
+  throw(ArgumentError("AI state has $(length(state)) words, shorter than its v5 header"))
  UInt32(state[1]) == STATE_VERSION ||
   throw(ArgumentError("unsupported AI state protocol version $(state[1])"))
 
@@ -147,8 +149,20 @@ function validate_state(
  expected_words <= MAX_STATE_WORDS ||
   throw(ArgumentError("AI state has $expected_words words, exceeding the protocol cap of $MAX_STATE_WORDS"))
  length(state) == expected_words ||
-  throw(ArgumentError("AI state has $(length(state)) words, expected $expected_words from its v3 counts"))
+  throw(ArgumentError("AI state has $(length(state)) words, expected $expected_words from its v5 counts"))
 
+ for entity_index in 1:entity_count
+  offset = STATE_HEADER_WORDS + (entity_index - 1) * ENTITY_WORDS
+  resource = UInt32(state[offset+15])
+  resource <= 2 ||
+   throw(ArgumentError("AI entity $entity_index has unknown current-order resource $resource"))
+  goal = UInt32(state[offset+17])
+  goal <= entity_count ||
+   throw(ArgumentError("AI entity $entity_index references current-order goal $goal outside 0:$entity_count"))
+  x, y = UInt32(state[offset+18]), UInt32(state[offset+19])
+  ((x == 0 && y == 0) || (1 <= x <= UInt32(state[9]) && 1 <= y <= UInt32(state[10]))) ||
+   throw(ArgumentError("AI entity $entity_index has an invalid current-order target ($x, $y)"))
+ end
  candidate_count == 0 && return nothing
  first_candidate = STATE_HEADER_WORDS + ENTITY_WORDS * entity_count + 1
  UInt32(state[first_candidate]) == 0 ||
@@ -158,6 +172,15 @@ function validate_state(
   kind = Int(UInt32(state[offset]))
   0 <= kind < CANDIDATE_KIND_COUNT ||
    throw(ArgumentError("AI candidate $candidate_index has unknown kind $kind"))
+  mask = UInt32(state[offset+12])
+  if kind == 13
+   0 < mask <= (UInt32(1) << CANDIDATE_VERB_COUNT) - UInt32(1) ||
+    throw(ArgumentError("AI actor-choice candidate $candidate_index has invalid verb mask $mask"))
+  else
+   iszero(mask) || throw(ArgumentError("AI candidate $candidate_index has verb mask outside actor choice"))
+  end
+  Int(UInt32(state[offset+7])) <= CANDIDATE_VERB_COUNT ||
+   throw(ArgumentError("AI candidate $candidate_index has unknown verb ID $(state[offset+7])"))
   for field in (2, 3)
    entity_index = Int(UInt32(state[offset+field-1]))
    0 <= entity_index <= entity_count ||
@@ -177,7 +200,7 @@ end
  return ntuple(field -> UInt32(@inbounds state[offset+field-1]), Val(N))
 end
 
-"""Parse a complete v3 state into header, entity, and candidate records."""
+"""Parse a complete v5 state into header, entity, and candidate records."""
 function parse_state(
  state::AbstractVector{<:Integer};
  terminal::Bool=false,
@@ -218,8 +241,8 @@ function create_policy(; seed::Integer=DEFAULT_RANDOM_SEED)
  init = (dimensions...) -> Flux.glorot_uniform(rng, dimensions...)
  return AiPolicy(
   Dense(STATE_HEADER_WORDS => EMBED_DIM, tanh; init),
-  Dense(ENTITY_WORDS => EMBED_DIM, tanh; init),
-  Dense(CANDIDATE_WORDS => EMBED_DIM, tanh; init),
+  Dense(ENTITY_FEATURE_COUNT => EMBED_DIM, tanh; init),
+  Dense(CANDIDATE_FEATURE_COUNT => EMBED_DIM, tanh; init),
   Chain(Dense(4 * EMBED_DIM => HIDDEN_DIM, tanh; init), Dense(HIDDEN_DIM => 1; init)),
   Chain(Dense(2 * EMBED_DIM => HIDDEN_DIM, tanh; init), Dense(HIDDEN_DIM => 1; init)),
  )
@@ -228,9 +251,11 @@ end
 @inline _bounded(value::Real, scale::Real) = clamp(Float32(value) / Float32(scale), -4.0f0, 4.0f0)
 @inline _hashed_feature(word::UInt32) = Float32(word % UInt32(65_537)) / 65_537.0f0
 
+# The protocol version is fixed by validation and is not a learned numeric feature.
+# Keep the historical constant header input when importing older model weights.
 @inline function _header_features(header::NTuple{STATE_HEADER_WORDS,UInt32})
  return (
-  _bounded(header[1], 3), _bounded(header[2], 8), _bounded(header[3], 8), _bounded(header[4], 300),
+  1.0f0, _bounded(header[2], 8), _bounded(header[3], 8), _bounded(header[4], 300),
   _bounded(header[5], 20_000), _bounded(header[6], 20_000), _bounded(header[7], 200), _bounded(header[8], 200),
   _bounded(header[9], 256), _bounded(header[10], 256), _bounded(header[11], 256), _bounded(header[12], MAX_CANDIDATES),
   _bounded(header[13], 50_000), _bounded(header[14], 50_000), _bounded(header[15], 50_000), _bounded(header[16], 50_000),
@@ -264,31 +289,47 @@ ChainRulesCore.@non_differentiable _worker_range_feature(::UInt32)
 
 @inline function _entity_features(entity::EntityObservation)
  words = entity.words
- # Owned workers encode exact action, resource phase, and carried amount in existing words.
  worker = words[4] == 1 && words[3] == 0
- action_feature = worker ? _worker_action_feature(words[11]) : _hashed_feature(words[11])
+ action_feature = words[3] == 0 ? _worker_action_feature(words[11]) : _hashed_feature(words[11])
  range_feature = worker ? _worker_range_feature(words[13]) : _bounded(words[13], 32)
  phase_feature = worker ? _worker_phase_feature(words[14]) : _bounded(words[14], 32)
  return (
-  _bounded(words[1], ENTITY_FEATURE_SCALE), _hashed_feature(words[2]), _bounded(words[3], 4), _bounded(words[4], 16),
+  _hashed_feature(words[2]), _bounded(words[3], 4), _bounded(words[4], 16),
   _bounded(words[5], 256), _bounded(words[6], 256), _bounded(words[7], 1_000), _bounded(words[8], 1_000),
   _bounded(words[9], 20_000), _bounded(words[10], 20_000), action_feature,
   worker ? _worker_cargo_feature(words[12]) : _bounded(words[12], 8),
   range_feature, phase_feature,
+  ntuple(index -> Float32(words[15] == UInt32(index)), 2)...,
+  ntuple(index -> Float32(!iszero(words[16] & (UInt32(1) << (index - 1)))), 32)...,
+  Float32(!iszero(words[17])),
+  Float32(!iszero(words[18]) && !iszero(words[19])),
+  iszero(words[18]) ? 0.0f0 : _bounded(words[18] - UInt32(1), 256),
+  iszero(words[19]) ? 0.0f0 : _bounded(words[19] - UInt32(1), 256),
  )
 end
+ChainRulesCore.@non_differentiable _entity_features(::EntityObservation)
 
-encode_entity(entity::EntityObservation)::Vector{Float32} = collect(_entity_features(entity))
+# Without the containing observation a goal ordinal cannot be resolved; state-level
+# inference and packed training fill the final thirteen dimensions by reference.
+encode_entity(entity::EntityObservation)::Vector{Float32} =
+ vcat(collect(_entity_features(entity)), zeros(Float32, 13))
 
 @inline function _candidate_features(candidate::CandidateObservation)
  words = candidate.words
- # Keep the original kind scale so migrated catalog-v4 encoder weights see
- # identical features for kinds 0:12; staged kinds extend that range.
- return (
-  _bounded(words[1], 13), _bounded(words[2], ENTITY_FEATURE_SCALE), _bounded(words[3], ENTITY_FEATURE_SCALE),
-  _hashed_feature(words[4]), _bounded(words[5], 256), _bounded(words[6], 256), _bounded(words[7], 128),
-  _bounded(words[8], 32), _bounded(words[9], 300), _bounded(words[10], 512), _bounded(words[11], 32),
+ base = (
+  _bounded(words[1], 13), _hashed_feature(words[4]), _bounded(words[5], 256),
+  _bounded(words[6], 256), _bounded(words[7], 128), _bounded(words[8], 32),
+  _bounded(words[9], 20_000), _bounded(words[10], 20_000), _bounded(words[11], 32),
   _bounded(_signed_word(words[12]), 1_000),
+ )
+ kind = Int(words[1])
+ verb = Int(words[8])
+ return (
+  base...,
+  ntuple(index -> Float32(kind == index - 1), CANDIDATE_KIND_COUNT)...,
+  ntuple(index -> Float32(verb == index), CANDIDATE_VERB_COUNT)...,
+  ntuple(index -> Float32(!iszero(words[4] & (UInt32(1) << (index - 1)))), 32)...,
+  ntuple(index -> Float32(!iszero(words[13] & (UInt32(1) << (index - 1)))), CANDIDATE_VERB_COUNT)...,
  )
 end
 
@@ -315,9 +356,9 @@ end
 
 InferenceWorkspace() = InferenceWorkspace(
  Vector{Float32}(undef, STATE_HEADER_WORDS), Vector{Float32}(undef, EMBED_DIM),
- Matrix{Float32}(undef, ENTITY_WORDS, 0), Matrix{Float32}(undef, EMBED_DIM, 0),
+ Matrix{Float32}(undef, ENTITY_FEATURE_COUNT, 0), Matrix{Float32}(undef, EMBED_DIM, 0),
  zeros(Float32, EMBED_DIM), Vector{Float32}(undef, EMBED_DIM),
- Matrix{Float32}(undef, CANDIDATE_WORDS, 0), Matrix{Float32}(undef, EMBED_DIM, 0),
+ Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, 0), Matrix{Float32}(undef, EMBED_DIM, 0),
  Matrix{Float32}(undef, 3 * EMBED_DIM, 0), Vector{Float32}(undef, HIDDEN_DIM),
  Matrix{Float32}(undef, HIDDEN_DIM, 0),
  Float32[], Vector{Float32}(undef, 2 * EMBED_DIM), Vector{Float32}(undef, HIDDEN_DIM),
@@ -326,12 +367,12 @@ InferenceWorkspace() = InferenceWorkspace(
 function _size_workspace!(workspace::InferenceWorkspace, entity_count::Int, candidate_count::Int)
  if entity_count > size(workspace.entity_input, 2)
   capacity = max(entity_count, max(16, 2 * size(workspace.entity_input, 2)))
-  workspace.entity_input = Matrix{Float32}(undef, ENTITY_WORDS, capacity)
+  workspace.entity_input = Matrix{Float32}(undef, ENTITY_FEATURE_COUNT, capacity)
   workspace.entity_embedding = Matrix{Float32}(undef, EMBED_DIM, capacity)
  end
  if candidate_count > size(workspace.candidate_input, 2)
   capacity = max(candidate_count, max(16, 2 * size(workspace.candidate_input, 2)))
-  workspace.candidate_input = Matrix{Float32}(undef, CANDIDATE_WORDS, capacity)
+  workspace.candidate_input = Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, capacity)
   workspace.candidate_embedding = Matrix{Float32}(undef, EMBED_DIM, capacity)
   workspace.score_input = Matrix{Float32}(undef, 3 * EMBED_DIM, capacity)
   workspace.hidden = Matrix{Float32}(undef, HIDDEN_DIM, capacity)
@@ -381,6 +422,13 @@ function _inference_forward!(
  if entity_count > 0
   for (column, entity) in enumerate(observation.entities)
    _feature_column!(workspace.entity_input, column, _entity_features(entity))
+  end
+  @inbounds for (column, entity) in enumerate(observation.entities)
+   goal_index = Int(entity.words[17])
+   for row in 1:13
+    workspace.entity_input[51+row, column] =
+     goal_index == 0 ? 0.0f0 : workspace.entity_input[row, goal_index]
+   end
   end
   @views mul!(
    workspace.entity_embedding[:, 1:entity_count],
@@ -464,7 +512,12 @@ function _inference_forward!(
 end
 
 function _entity_embeddings(policy::AiPolicy, observation::StateObservation)
- return map(entity -> policy.entity_encoder(encode_entity(entity)), observation.entities)
+ own_features = map(_entity_features, observation.entities)
+ return map(eachindex(observation.entities)) do index
+  goal_index = Int(observation.entities[index].words[17])
+  goal_features = goal_index == 0 ? ntuple(_ -> 0.0f0, 13) : own_features[goal_index][1:13]
+  policy.entity_encoder(collect((own_features[index]..., goal_features...)))
+ end
 end
 
 function _encoded_context(policy::AiPolicy, observation::StateObservation)
@@ -659,13 +712,15 @@ function default_checkpoint_path()::String
  return joinpath(root, "war1gus", "trajectory_ppo.jls")
 end
 
-function checkpoint_payload(policy::AiPolicy, optimizer_state, update_count::Integer)
+function checkpoint_payload(policy::AiPolicy, optimizer_state, update_count::Integer; migration_source=nothing)
  return (
   version=CHECKPOINT_VERSION,
   protocol_version=Int(STATE_VERSION),
   header_words=STATE_HEADER_WORDS,
   entity_words=ENTITY_WORDS,
   candidate_words=CANDIDATE_WORDS,
+  entity_features=ENTITY_FEATURE_COUNT,
+  candidate_features=CANDIDATE_FEATURE_COUNT,
   max_candidates=MAX_CANDIDATES,
   catalog_version=CATALOG_VERSION,
   reward_version=REWARD_VERSION,
@@ -673,6 +728,7 @@ function checkpoint_payload(policy::AiPolicy, optimizer_state, update_count::Int
   ppo_version=PPO_VERSION,
   algorithm=PPO_ALGORITHM,
   update_count=Int(update_count),
+  migration_source=migration_source,
   model_state=Flux.state(policy),
   optimizer_state=optimizer_state,
  )
@@ -682,7 +738,8 @@ function save_policy_checkpoint!(
  path::AbstractString,
  policy::AiPolicy,
  optimizer_state,
- update_count::Integer,
+ update_count::Integer;
+ migration_source=nothing,
 )::Nothing
  update_count >= 0 || throw(ArgumentError("checkpoint update count must not be negative"))
  directory = dirname(path)
@@ -690,7 +747,7 @@ function save_policy_checkpoint!(
  temporary = joinpath(directory, ".$(basename(path)).$(getpid()).$(time_ns()).tmp")
  try
   open(temporary, "w") do io
-   serialize(io, checkpoint_payload(policy, optimizer_state, update_count))
+   serialize(io, checkpoint_payload(policy, optimizer_state, update_count; migration_source))
    flush(io)
   end
   mv(temporary, path; force=true)
@@ -700,6 +757,8 @@ function save_policy_checkpoint!(
  end
  return nothing
 end
+
+_ppo_optimizer() = Flux.OptimiserChain(Flux.ClipNorm(1.0f0), Flux.Adam(1.0f-3))
 
 function _optimizer_shapes_match(saved, fresh)::Bool
  typeof(saved) == typeof(fresh) || return false
@@ -713,22 +772,25 @@ end
 function _validate_checkpoint_payload(payload, fresh_optimizer_state)::Nothing
  payload isa NamedTuple || throw(ArgumentError("AI checkpoint has an invalid format"))
  required = (
-  :version, :protocol_version, :header_words, :entity_words, :candidate_words, :max_candidates,
-  :catalog_version, :reward_version, :policy_version, :ppo_version, :algorithm, :update_count,
+  :version, :protocol_version, :header_words, :entity_words, :entity_features, :candidate_words, :max_candidates,
+  :candidate_features, :catalog_version, :reward_version, :policy_version, :ppo_version, :algorithm, :update_count,
   :model_state, :optimizer_state,
  )
  all(field -> hasproperty(payload, field), required) ||
-  throw(ArgumentError("AI checkpoint is missing v4 PPO compatibility metadata"))
- payload.version == CHECKPOINT_VERSION || throw(ArgumentError("AI checkpoint version $(payload.version) is unsupported"))
+  throw(ArgumentError("AI checkpoint is missing v7 policy compatibility metadata; migrate older checkpoints explicitly"))
+ payload.version == CHECKPOINT_VERSION || throw(ArgumentError("AI checkpoint version $(payload.version) is unsupported; migrate older checkpoints explicitly"))
  Int(payload.protocol_version) == Int(STATE_VERSION) || throw(ArgumentError("AI checkpoint protocol is incompatible"))
  Int(payload.header_words) == STATE_HEADER_WORDS || throw(ArgumentError("AI checkpoint header shape is incompatible"))
  Int(payload.entity_words) == ENTITY_WORDS || throw(ArgumentError("AI checkpoint entity shape is incompatible"))
+ Int(payload.entity_features) == ENTITY_FEATURE_COUNT || throw(ArgumentError("AI checkpoint entity feature shape is incompatible"))
  Int(payload.candidate_words) == CANDIDATE_WORDS || throw(ArgumentError("AI checkpoint candidate shape is incompatible"))
+ Int(payload.candidate_features) == CANDIDATE_FEATURE_COUNT ||
+  throw(ArgumentError("AI checkpoint candidate feature shape is incompatible"))
  Int(payload.max_candidates) == MAX_CANDIDATES || throw(ArgumentError("AI checkpoint candidate cap is incompatible"))
- Int(payload.catalog_version) in (4, 5, 6, 7, 8, CATALOG_VERSION) ||
-  throw(ArgumentError("AI checkpoint catalog version $(payload.catalog_version) is incompatible with catalog version $CATALOG_VERSION; use a compatible checkpoint or explicitly reset the old checkpoint and its league snapshots (--reset-train or train --reset)"))
- Int(payload.reward_version) in (3, REWARD_VERSION) ||
-  throw(ArgumentError("AI checkpoint reward version $(payload.reward_version) is incompatible with rejection-feedback reward version $REWARD_VERSION; use a compatible checkpoint or explicitly reset the old checkpoint and its league snapshots (--reset-train or train --reset)"))
+ Int(payload.catalog_version) == CATALOG_VERSION ||
+  throw(ArgumentError("AI checkpoint catalog version is incompatible"))
+ Int(payload.reward_version) == REWARD_VERSION ||
+  throw(ArgumentError("AI checkpoint reward version is incompatible"))
  Int(payload.policy_version) == POLICY_VERSION || throw(ArgumentError("AI checkpoint policy version is incompatible"))
  Int(payload.ppo_version) == PPO_VERSION || throw(ArgumentError("AI checkpoint PPO version is incompatible"))
  payload.algorithm == PPO_ALGORITHM || throw(ArgumentError("AI checkpoint algorithm is incompatible"))
@@ -747,17 +809,6 @@ function load_policy_checkpoint!(path::AbstractString, policy::AiPolicy, fresh_o
   Flux.loadmodel!(policy, payload.model_state)
  catch error
   throw(ArgumentError("AI checkpoint model parameters are incompatible: $(sprint(showerror, error))"))
- end
- if Int(payload.catalog_version) != CATALOG_VERSION || Int(payload.reward_version) != REWARD_VERSION
-  log_event(
-   "checkpoint_contract_migration";
-   from_catalog_version=Int(payload.catalog_version),
-   to_catalog_version=CATALOG_VERSION,
-   from_reward_version=Int(payload.reward_version),
-   to_reward_version=REWARD_VERSION,
-   update_count=Int(payload.update_count),
-   warning="Resuming existing weights and optimizer after catalog/reward changes; further training may be needed. The next checkpoint save will write current catalog and reward versions.",
-  )
  end
  return (update_count=Int(payload.update_count), optimizer_state=payload.optimizer_state)
 end
@@ -951,7 +1002,7 @@ end
 function _load_frozen_policy(trainer::OnlineTrainer, path::AbstractString)::AiPolicy
  isfile(path) || throw(ArgumentError("frozen league snapshot does not exist: $path"))
  frozen = create_policy(seed=0xF00D)
- optimizer = Flux.OptimiserChain(Flux.ClipNorm(1.0f0), Flux.Adam(1.0f-3))
+ optimizer = _ppo_optimizer()
  fresh_optimizer_state = Flux.setup(optimizer, frozen)
  load_policy_checkpoint!(path, frozen, fresh_optimizer_state)
  return frozen
@@ -1083,7 +1134,7 @@ function create_trainer(
  selected_path = String(checkpoint_path)
  selected_league_path = abspath(String(league_path))
  selected_override = isnothing(league_snapshot_override) ? nothing : abspath(String(league_snapshot_override))
- optimizer = Flux.OptimiserChain(Flux.ClipNorm(1.0f0), Flux.Adam(1.0f-3))
+ optimizer = _ppo_optimizer()
  fresh_optimizer_state = Flux.setup(optimizer, selected_policy)
  restored = if mode == MODE_RESET_TRAIN && !read_only
   reset_policy_checkpoint!(selected_path; league_path=selected_league_path)
@@ -1222,6 +1273,7 @@ function trajectory_targets_and_advantages(trainer::OnlineTrainer, fragments::Ve
 end
 
 include("training.jl")
+include("offline.jl")
 
 function _pending_step_count(fragments::Vector{TrajectoryFragment})::Int
  return sum(length(fragment.steps) for fragment in fragments)
@@ -1612,9 +1664,9 @@ function _warmup_state(; terminal::Bool=false)::Vector{UInt32}
   STATE_VERSION, 0, 0, 300, 500, 500, 20, 4, 128, 128, 1, terminal ? 0 : 2,
   1_000, 1_000, 500, 500, 0, 0, 0, 0, 0, 0,
  ]
- entity = UInt32[1, 0x1234, 1, 1, 20, 20, 60, 60, 400, 0, 0, 0, 1, 4]
- wait = UInt32[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
- gather = UInt32[1, 1, 0, 0, 20, 20, 1, 0, 5, 10, 1, 100]
+ entity = UInt32[1, 0x1234, 1, 1, 20, 20, 60, 60, 400, 0, 0, 0, 1, 4, 1, 0x80000001, 1, 20, 21]
+ wait = UInt32[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+ gather = UInt32[1, 1, 0, 0, 20, 20, 1, 0, 5, 10, 1, 100, 0]
  return terminal ? vcat(header, entity) : vcat(header, entity, wait, gather)
 end
 

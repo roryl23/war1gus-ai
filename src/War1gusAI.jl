@@ -3,6 +3,7 @@ module War1gusAI
 using Sockets
 
 include("logging.jl")
+include("json.jl")
 include("model.jl")
 
 const DEFAULT_HOST = "127.0.0.1"
@@ -10,7 +11,7 @@ const DEFAULT_PORT = 48721
 const INIT_PREFIX = UInt8('I')
 const STEP_PREFIX = UInt8('S')
 const END_PREFIX = UInt8('E')
-const PROTOCOL_VERSION = UInt8(3)
+const PROTOCOL_VERSION = UInt8(5)
 const CLIENT_SHUTDOWN_GRACE_SECONDS = 1.0
 
 struct StepFrame
@@ -20,7 +21,7 @@ struct StepFrame
  candidate_count::Int
 end
 
-"""Validate the exact two-byte v3 setup frame sent by Stratagus."""
+"""Validate the exact two-byte v5 setup frame sent by Stratagus."""
 function validate_init_frame(frame::AbstractVector{UInt8})::Nothing
  length(frame) == 2 || throw(ArgumentError("AI setup frame must contain exactly two bytes"))
  frame[1] == INIT_PREFIX || throw(ArgumentError("AI setup frame has an invalid prefix"))
@@ -67,7 +68,7 @@ function write_u32_be(io::IO, value::UInt32)::Nothing
  return nothing
 end
 
-"""Read one variable-length v3 step or terminal frame after its prefix has been consumed."""
+"""Read one variable-length v5 step or terminal frame after its prefix has been consumed."""
 function decode_step_frame(io::IO, prefix::UInt8)::Union{StepFrame,Nothing}
  (prefix == STEP_PREFIX || prefix == END_PREFIX) || throw(ArgumentError("AI frame has an invalid prefix"))
  envelope = read_exact(io, 16)
@@ -82,7 +83,7 @@ function decode_step_frame(io::IO, prefix::UInt8)::Union{StepFrame,Nothing}
   throw(ArgumentError("AI step frame must contain at least the wait candidate"))
  prefix == END_PREFIX && frame_candidate_count != 0 &&
   throw(ArgumentError("AI terminal frame must not contain candidates"))
- word_count >= STATE_HEADER_WORDS || throw(ArgumentError("AI frame word count $word_count is shorter than the v3 header"))
+ word_count >= STATE_HEADER_WORDS || throw(ArgumentError("AI frame word count $word_count is shorter than the v5 header"))
  word_count <= MAX_STATE_WORDS ||
   throw(ArgumentError("AI frame word count $word_count exceeds the protocol cap of $MAX_STATE_WORDS"))
 

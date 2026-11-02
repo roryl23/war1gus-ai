@@ -356,28 +356,34 @@ end
   end
 end
 
-@testset "event logger bounded shutdown" begin
+@testset "event logger drains a blocked writer before shutdown" begin
   War1gusAI.stop_event_logger!()
   path = tempname()
   stdout_io = BlockingLoggerIO(Channel{Nothing}(1), Base.Event())
-  logger = nothing
+  stop_task = nothing
 
   try
-    @test War1gusAI.start_event_logger!(path=path, stdout_io=stdout_io, mirror_to_stdout=true) === nothing
-    logger = War1gusAI.EVENT_LOGGER[]
-    @test !isnothing(logger)
-    War1gusAI.log_event("blocked_writer")
+    War1gusAI.start_event_logger!(path=path, stdout_io=stdout_io, mirror_to_stdout=true)
+    War1gusAI.log_event("step")
     @test timedwait(() -> isready(stdout_io.entered), 5.0) == :ok
+    take!(stdout_io.entered)
+    War1gusAI.log_event("episode_finalized")
+    stop_task = @async War1gusAI.stop_event_logger!()
 
-    elapsed = @elapsed War1gusAI.stop_event_logger!()
-    @test elapsed < War1gusAI.EVENT_LOGGER_SHUTDOWN_TIMEOUT_SECONDS + 2.0
-    @test War1gusAI.EVENT_LOGGER[] === nothing
+    # A former one-second shutdown deadline silently dropped the queued terminal.
+    @test timedwait(() -> istaskdone(stop_task), 1.5) == :timed_out
+    notify(stdout_io.release)
+    wait(stop_task)
+
+    lines = readlines(path)
+    @test length(lines) == 2
+    @test all(is_json_line, lines)
+    @test occursin("\"type\":\"step\"", lines[1])
+    @test occursin("\"type\":\"episode_finalized\"", lines[2])
   finally
     notify(stdout_io.release)
+    !isnothing(stop_task) && wait(stop_task)
     War1gusAI.stop_event_logger!()
-    if !isnothing(logger)
-      @test timedwait(() -> istaskdone(logger.task), 5.0) == :ok
-    end
     rm(path; force=true)
   end
 end

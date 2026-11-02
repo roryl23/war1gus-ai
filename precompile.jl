@@ -1,7 +1,7 @@
 using War1gusAI
 using Sockets
 
-# Exercise the application on disposable v3 data, including the real TCP accept,
+# Exercise the application on disposable v5 data, including the real TCP accept,
 # frame decoding, per-player session, response, and terminal paths.
 function warmup_inference_runtime!()
     mktempdir() do directory
@@ -13,15 +13,15 @@ function warmup_inference_runtime!()
             seed=7,
         )
         state = UInt32[
-            3, 0, 0, 300, 500, 500, 20, 4, 128, 128, 32, 32,
+            5, 0, 0, 300, 500, 500, 20, 4, 128, 128, 32, 32,
             1_000, 1_000, 500, 500, 0, 0, 0, 0, 0, 0,
         ]
         for index in 1:32
-            append!(state, UInt32[index, 0x1234 + index, 1, 1, 20, 20, 60, 60, 400, 0, 0, 0, 1, 4])
+            append!(state, UInt32[index, 0x1234+index, 1, 1, 20, 20, 60, 60, 400, 0, 0, 0, 1, 4, index%3, 0x80000001, index, 20, 21])
         end
-        append!(state, zeros(UInt32, 12)) # The mandatory first candidate is wait.
+        append!(state, zeros(UInt32, 13)) # The mandatory first candidate is wait.
         for index in 1:31
-            append!(state, UInt32[index % 12 + 1, index, (index % 32) + 1, 0, 20, 20, 1, 0, 5, 10, 1, index])
+            append!(state, UInt32[index%12+1, index, (index%32)+1, 0, 20, 20, 1, 0, 5, 10, 1, index, 0])
         end
 
         function frame(prefix::UInt8, sequence::UInt32, state::Vector{UInt32})
@@ -44,7 +44,7 @@ function warmup_inference_runtime!()
             trainer, War1gusAI.ClientSession(), UInt32(0), Int32(0), decoded.state,
         )
         terminal = copy(state)
-        resize!(terminal, 22 + 32 * 14)
+        resize!(terminal, 22 + 32 * 19)
         terminal[12] = 0
 
         listener = listen(ip"127.0.0.1", 0)
@@ -55,7 +55,7 @@ function warmup_inference_runtime!()
         client = nothing
         try
             client = connect(ip"127.0.0.1", port)
-            write(client, UInt8['I', 3])
+            write(client, UInt8['I', 5])
             for sequence in 0:1
                 write(client, frame(UInt8('S'), UInt32(sequence), state))
                 flush(client)

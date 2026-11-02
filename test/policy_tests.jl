@@ -49,42 +49,39 @@ end
 
 function representative_ppo_observations()
  return [
-  War1gusAI.parse_state(v3_state(
-   cycle=101,
-   entities=[v3_entity(slot=1, hp=20), v3_entity(slot=2, role=3), v3_entity(slot=3, relation=2)],
+  War1gusAI.parse_state(v5_state(cycle=101,
+   entities=[v5_entity(slot=1, hp=20, resource=1, argument=0x80000001, goal=2, target_x=1, target_y=128),
+    v5_entity(slot=2, role=3, resource=2, argument=0x40010000, goal=1, target_x=128, target_y=1),
+    v5_entity(slot=3, relation=2, argument=0xffffffff)],
    candidates=[
-    v3_candidate(),
-    v3_candidate(kind=6, actor=3, target=1, bootstrap=400),
-    v3_candidate(kind=7, actor=0, target=2, x=40, group_size=2),
-    v3_candidate(kind=6, actor=1, target=3, bootstrap=-300, group_size=1),
-    v3_candidate(kind=8, actor=3, target=3, bootstrap=200),
-   ],
-  )),
-  War1gusAI.parse_state(v3_state(
-   cycle=202, entities=[v3_entity(slot=9, role=2, hp=37)],
+    v5_candidate(),
+    v5_candidate(kind=6, actor=3, target=1, verb=13, auxiliary=0x80010001, gold=400, wood=100, ready=3, bootstrap=400),
+    v5_candidate(kind=7, actor=0, target=2, verb=8, auxiliary=0x00010001, x=40, group_size=2),
+    v5_candidate(kind=6, actor=1, target=3, bootstrap=-300, group_size=1),
+    v5_candidate(kind=8, actor=3, target=3, bootstrap=200),
+   ],)),
+  War1gusAI.parse_state(v5_state(cycle=202, entities=[v5_entity(slot=9, role=2, hp=37,
+    resource=2, argument=0x00010002, goal=1, target_x=64, target_y=70)],
    candidates=[
-    v3_candidate(),
-    v3_candidate(kind=8, actor=1, target=1, bootstrap=-450),
-    v3_candidate(kind=7, actor=0, target=1, x=85),
-   ],
-  )),
-  War1gusAI.parse_state(v3_state(
-   cycle=303, entities=Vector{UInt32}[],
+    v5_candidate(),
+    v5_candidate(kind=8, actor=1, target=1, verb=23, gold=800, wood=200, ready=1, bootstrap=-450),
+    v5_candidate(kind=7, actor=0, target=1, x=85),
+   ],)),
+  War1gusAI.parse_state(v5_state(cycle=303, entities=Vector{UInt32}[],
    candidates=[
-    v3_candidate(),
-    v3_candidate(kind=7, x=14),
-    v3_candidate(kind=0, bootstrap=12_000),
-    v3_candidate(kind=7, x=90, bootstrap=-100),
-   ],
-  )),
-  War1gusAI.parse_state(v3_state(
-   cycle=404, entities=[v3_entity(slot=4, hp=53), v3_entity(slot=5, relation=3, role=2)],
+    v5_candidate(),
+    v5_candidate(kind=7, x=14),
+    v5_candidate(kind=0, bootstrap=12_000),
+    v5_candidate(kind=7, x=90, bootstrap=-100),
+   ],)),
+  War1gusAI.parse_state(v5_state(cycle=404, entities=[
+    v5_entity(slot=4, hp=53, resource=1, argument=0x55555555, goal=2),
+    v5_entity(slot=5, relation=3, role=2, resource=2, argument=0xaaaaaaaa, goal=1, target_x=33, target_y=81)],
    candidates=[
-    v3_candidate(),
-    v3_candidate(kind=6, actor=2, target=1),
-    v3_candidate(kind=6, actor=1, target=2, bootstrap=550),
-   ],
-  )),
+    v5_candidate(),
+    v5_candidate(kind=6, actor=2, target=1),
+    v5_candidate(kind=6, actor=1, target=2, bootstrap=550),
+   ],)),
  ]
 end
 
@@ -113,6 +110,8 @@ end
   end
   clip_epsilon, value_coefficient, entropy_coefficient = 0.2f0, 0.5f0, 0.01f0
   batch = War1gusAI._pack_ppo_batch(steps, targets, advantages)
+  @test size(batch.entities, 1) == War1gusAI.ENTITY_FEATURE_COUNT == 64
+  @test any(!iszero, @view batch.entities[14:64, :])
   scalar = Flux.withgradient(policy) do trained_policy
    scalar_ppo_reference(
     trained_policy, steps, targets, advantages, clip_epsilon,
@@ -125,6 +124,7 @@ end
    )
   end
   @test packed.val ≈ scalar.val atol = 2f-5 rtol = 2f-5
+  @test any(!iszero, @view packed.grad[1].entity_encoder.weight[:, 52:64])
   for (actual, expected) in zip(policy_gradient_arrays(packed.grad[1]), policy_gradient_arrays(scalar.grad[1]))
    # Matmul over packed columns changes Float32 reduction order from the
    # scalar path, particularly through the segmented entity mean.
@@ -340,12 +340,12 @@ end
 
 @testset "opening hints bias exploration without removing other choices" begin
  candidates = [
-  v3_candidate(),
-  v3_candidate(kind=14, group_size=1),
-  v3_candidate(kind=14, group_size=2),
-  v3_candidate(kind=14),
+  v5_candidate(),
+  v5_candidate(kind=14, group_size=1),
+  v5_candidate(kind=14, group_size=2),
+  v5_candidate(kind=14),
  ]
- observation = War1gusAI.parse_state(v3_state(candidates=candidates))
+ observation = War1gusAI.parse_state(v5_state(candidates=candidates))
  scores = zeros(Float32, length(candidates))
  log_probabilities = War1gusAI.training_action_log_probabilities(scores, observation.candidates)
  probabilities = exp.(log_probabilities)
@@ -354,8 +354,8 @@ end
  @test probabilities ≈ Float32[0.05, 0.05+0.8*8/41, 0.05+0.8*32/41, 0.05+0.8/41] atol = 1f-6
  @test probabilities[3] > probabilities[2] > probabilities[4] > probabilities[1]
 
- plain = War1gusAI.parse_state(v3_state(candidates=[
-  v3_candidate(), v3_candidate(kind=14), v3_candidate(kind=14), v3_candidate(kind=14),
+ plain = War1gusAI.parse_state(v5_state(candidates=[
+  v5_candidate(), v5_candidate(kind=14), v5_candidate(kind=14), v5_candidate(kind=14),
  ]))
  plain_probabilities = exp.(War1gusAI.training_action_log_probabilities(scores, plain.candidates))
  @test plain_probabilities ≈ Float32[0.05, 0.05+0.8/3, 0.05+0.8/3, 0.05+0.8/3] atol = 1f-6
@@ -372,8 +372,8 @@ end
 end
 
 @testset "temperature sampler and saturated PPO actor derivatives" begin
- observation = War1gusAI.parse_state(v3_state(candidates=[
-  v3_candidate(bootstrap=38_000), v3_candidate(kind=7, bootstrap=0),
+ observation = War1gusAI.parse_state(v5_state(candidates=[
+  v5_candidate(bootstrap=38_000), v5_candidate(kind=7, bootstrap=0),
  ]))
  scores = Float32[38, 0]
  temperature = 20.0f0
@@ -495,14 +495,10 @@ end
 @testset "entity-free PPO does not advance Adam's entity momentum" begin
  policy = War1gusAI.create_policy(seed=47)
  optimizer_state = Flux.setup(Flux.Adam(1.0f-3), policy)
- with_entity = War1gusAI.parse_state(v3_state(
-  entities=[v3_entity(slot=1, hp=35)],
-  candidates=[v3_candidate(), v3_candidate(kind=7, actor=1, x=51)],
- ))
- without_entity = War1gusAI.parse_state(v3_state(
-  entities=Vector{UInt32}[],
-  candidates=[v3_candidate(), v3_candidate(kind=7, x=51)],
- ))
+ with_entity = War1gusAI.parse_state(v5_state(entities=[v5_entity(slot=1, hp=35)],
+  candidates=[v5_candidate(), v5_candidate(kind=7, actor=1, x=51)],))
+ without_entity = War1gusAI.parse_state(v5_state(entities=Vector{UInt32}[],
+  candidates=[v5_candidate(), v5_candidate(kind=7, x=51)],))
  for observation in (with_entity, without_entity)
   scores, value = War1gusAI._policy_forward(policy, observation)
   step = War1gusAI.TrajectoryStep(
@@ -524,13 +520,13 @@ end
 end
 
 @testset "variable entity and candidate policy" begin
- entities = Vector{UInt32}[v3_entity(slot=1, relation=1, role=1), v3_entity(slot=2, relation=2, role=3, hp=45)]
+ entities = Vector{UInt32}[v5_entity(slot=1, relation=1, role=1), v5_entity(slot=2, relation=2, role=3, hp=45)]
  candidates = Vector{UInt32}[
-  v3_candidate(),
-  v3_candidate(kind=6, actor=1, target=2, distance=10, bootstrap=50),
-  v3_candidate(kind=10, actor=1, group_size=1, formation=2, bootstrap=100),
+  v5_candidate(),
+  v5_candidate(kind=6, actor=1, target=2, gold=10, bootstrap=50),
+  v5_candidate(kind=10, actor=1, group_size=1, verb=2, bootstrap=100),
  ]
- state = v3_state(entities=entities, candidates=candidates)
+ state = v5_state(entities=entities, candidates=candidates)
  observation = War1gusAI.parse_state(state)
  @test length(observation.entities) == 2
  @test length(observation.candidates) == 3
@@ -539,21 +535,21 @@ end
   "x-choice", "y-choice", "page-choice",
  ]
  @test_throws ArgumentError War1gusAI.candidate_name(19)
- far_edge = War1gusAI.parse_state(v3_state(candidates=[
-  v3_candidate(), v3_candidate(kind=16, x=1022, y=1022),
-  v3_candidate(kind=16, x=1023, y=1023),
+ far_edge = War1gusAI.parse_state(v5_state(candidates=[
+  v5_candidate(), v5_candidate(kind=16, x=1022, y=1022),
+  v5_candidate(kind=16, x=1023, y=1023),
  ]))
  near_edge_features = War1gusAI.encode_candidate(far_edge.candidates[2])
  far_edge_features = War1gusAI.encode_candidate(far_edge.candidates[3])
- @test near_edge_features[5] < far_edge_features[5] < 4
- @test near_edge_features[6] < far_edge_features[6] < 4
+ @test near_edge_features[3] < far_edge_features[3] < 4
+ @test near_edge_features[4] < far_edge_features[4] < 4
 
  policy = War1gusAI.create_policy(seed=17)
  scores = War1gusAI.candidate_scores(policy, observation)
  @test length(scores) == 3
  @test all(isfinite, scores)
  @test isfinite(War1gusAI.value_estimate(policy, observation))
- peaked = War1gusAI.parse_state(v3_state(candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1, bootstrap=1_000_000)]))
+ peaked = War1gusAI.parse_state(v5_state(candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1, bootstrap=1_000_000)]))
  peaked_log_probability, peaked_entropy = War1gusAI.candidate_log_probability_and_entropy(policy, peaked, 1)
  @test isfinite(peaked_log_probability)
  @test isfinite(peaked_entropy)
@@ -571,17 +567,20 @@ end
  bad_actor = copy(state)
  bad_actor[War1gusAI.STATE_HEADER_WORDS+War1gusAI.ENTITY_WORDS*2+War1gusAI.CANDIDATE_WORDS+2] = 3
  @test_throws ArgumentError War1gusAI.parse_state(bad_actor)
- @test_throws ArgumentError War1gusAI.parse_state(v3_state(candidates=Vector{UInt32}[]))
+ bad_verb = copy(state)
+ bad_verb[War1gusAI.STATE_HEADER_WORDS+War1gusAI.ENTITY_WORDS*2+War1gusAI.CANDIDATE_WORDS+8] = 28
+ @test_throws ArgumentError War1gusAI.parse_state(bad_verb)
+ @test_throws ArgumentError War1gusAI.parse_state(v5_state(candidates=Vector{UInt32}[]))
 end
 
-@testset "worker order and cargo retain the existing entity feature width" begin
+@testset "legacy worker cargo and v5 semantic intent features" begin
  function worker_features(; action=1, phase=0, flags=0, sight=4, carried_kind=0, held=0)
-  worker = v3_entity(role=1, relation=0)
+  worker = v5_entity(role=1, relation=0)
   worker[11] = UInt32(16 * action + flags)
   worker[12] = UInt32(2 + 16 * carried_kind)
   worker[13] = UInt32(3 + 256 * held)
   worker[14] = UInt32(256 * phase + sight)
-  observation = War1gusAI.parse_state(v3_state(entities=[worker]))
+  observation = War1gusAI.parse_state(v5_state(entities=[worker]))
   return War1gusAI.encode_entity(only(observation.entities))
  end
 
@@ -592,79 +591,108 @@ end
  travel = worker_features(action=20, phase=5)
  gather = worker_features(action=20, phase=60)
  returning = worker_features(action=20, phase=70)
- @test length(idle) == War1gusAI.ENTITY_WORDS == 14
- @test [features[11] for features in (idle, move, build, repair, travel)] ==
+ @test length(idle) == War1gusAI.ENTITY_FEATURE_COUNT == 64
+ @test War1gusAI.ENTITY_WORDS == 19
+ @test [features[10] for features in (idle, move, build, repair, travel)] ==
        Float32[1, 5, 17, 19, 20] ./ 32
- @test idle[11] < move[11] < build[11] < repair[11] < travel[11]
- @test [features[14] for features in (travel, gather, returning)] ==
+ @test idle[10] < move[10] < build[10] < repair[10] < travel[10]
+ @test [features[13] for features in (travel, gather, returning)] ==
        Float32[5, 60, 70] ./ 128 .+ 4f0 / 32_768
- @test travel[14] < gather[14] < returning[14]
- @test worker_features(action=20, phase=59, sight=255)[14] <
-       worker_features(action=20, phase=60, sight=0)[14]
- @test worker_features(action=19, flags=15)[11] < travel[11]
- @test worker_features(action=20, flags=15)[11] < worker_features(action=21)[11]
- @test worker_features(action=20, flags=5)[11] == 20f0 / 32 + 5f0 / 512
- @test worker_features(action=20, phase=120, sight=255)[14] ==
+ @test travel[13] < gather[13] < returning[13]
+ @test worker_features(action=20, phase=59, sight=255)[13] <
+       worker_features(action=20, phase=60, sight=0)[13]
+ @test worker_features(action=19, flags=15)[10] < travel[10]
+ @test worker_features(action=20, flags=15)[10] < worker_features(action=21)[10]
+ @test worker_features(action=20, flags=5)[10] == 20f0 / 32 + 5f0 / 512
+ @test worker_features(action=20, phase=120, sight=255)[13] ==
        120f0 / 128 + 255f0 / 32_768
- @test idle[12] == move[12] == gather[12] == 2f0 / 256
- @test idle[13] == move[13] == gather[13] == 3f0 / 32
+ @test idle[11] == move[11] == gather[11] == 2f0 / 256
+ @test idle[12] == move[12] == gather[12] == 3f0 / 32
 
  gold = worker_features(action=20, phase=60, carried_kind=1, held=50)
  wood = worker_features(action=20, phase=60, carried_kind=2, held=50)
  oil = worker_features(action=20, phase=60, carried_kind=3, held=50)
  full = worker_features(carried_kind=1, held=600)
- @test gold[12] < wood[12] < oil[12]
- @test gold[13] == 3f0 / 32 + 50f0 / 100
- @test full[13] == 3f0 / 32 + 4f0
- @test gold[11] == gather[11]
- @test all(index -> gold[index] == gather[index], 1:10)
- @test gold[14] == gather[14]
+ @test gold[11] < wood[11] < oil[11]
+ @test gold[12] == 3f0 / 32 + 50f0 / 100
+ @test full[12] == 3f0 / 32 + 4f0
+ @test gold[10] == gather[10]
+ @test all(index -> gold[index] == gather[index], 1:9)
+ @test gold[13] == gather[13]
 
- non_worker = v3_entity(role=3)
+ non_worker = v5_entity(role=3)
  non_worker[11] = 16 * 20
  non_worker[13] = 300
  non_worker[14] = 256 * 60 + 4
- observation = War1gusAI.parse_state(v3_state(entities=[non_worker]))
+ observation = War1gusAI.parse_state(v5_state(entities=[non_worker]))
  decoded = War1gusAI.encode_entity(only(observation.entities))
- @test decoded[11] == Float32((16 * 20) % 65_537) / 65_537f0
+ @test decoded[10] == Float32((16 * 20) % 65_537) / 65_537f0
+ @test decoded[12] == 4f0
  @test decoded[13] == 4f0
- @test decoded[14] == 4f0
 
- enemy_worker = v3_entity(role=1, relation=1)
+ enemy_worker = v5_entity(role=1, relation=1)
  enemy_worker[11] = 9
  enemy_worker[14] = 4
- enemy_observation = War1gusAI.parse_state(v3_state(entities=[enemy_worker]))
+ enemy_observation = War1gusAI.parse_state(v5_state(entities=[enemy_worker]))
  enemy_features = War1gusAI.encode_entity(only(enemy_observation.entities))
- @test enemy_features[11] == 9f0 / 65_537
- @test enemy_features[14] == 4f0 / 32
+ @test enemy_features[10] == 9f0 / 65_537
+ @test enemy_features[13] == 4f0 / 32
+
+ @test size(War1gusAI.create_policy(seed=17).entity_encoder.weight, 2) == 64
+ bare = War1gusAI.encode_entity(only(War1gusAI.parse_state(v5_state()).entities))
+ @test all(iszero, bare[14:64])
+ intent = v5_entity(resource=1, argument=0x80010003, goal=2, target_x=1, target_y=128)
+ goal = v5_entity(slot=3, relation=2, role=3, resource=2)
+ intent_state = War1gusAI.parse_state(v5_state(entities=[intent, goal]))
+ features = War1gusAI.encode_entity(intent_state.entities[1])
+ @test features[1:13] == War1gusAI.encode_entity(only(War1gusAI.parse_state(v5_state()).entities))[1:13]
+ @test features[14:15] == Float32[1, 0]
+ @test War1gusAI.encode_entity(intent_state.entities[2])[14:15] == Float32[0, 1]
+ @test features[16:19] == Float32[1, 1, 0, 0]
+ @test features[16+16] == features[16+31] == 1f0
+ @test sum(features[16:47]) == 4f0
+ @test features[48:51] == Float32[1, 1, 0, 127/256]
+ @test all(iszero, features[52:64]) # An isolated entity has no goal lookup context.
+ policy = War1gusAI.create_policy(seed=17)
+ workspace = War1gusAI.InferenceWorkspace()
+ War1gusAI._inference_forward!(workspace, policy, intent_state)
+ @test workspace.entity_input[52:64, 1] == War1gusAI.encode_entity(intent_state.entities[2])[1:13]
+ @test all(iszero, workspace.entity_input[52:64, 2])
+ @test workspace.entity_input[52:64, 1] != workspace.entity_input[1:13, 1]
+ for (field, value, changed) in ((15, 2, 14:15), (16, 0x40000000, 16:47),
+  (17, 0, 48:48), (18, 65, 49:50), (19, 64, 49:51))
+  variant = copy(intent)
+  variant[field] = UInt32(value)
+  variant[18] == 0 && (variant[19] = 0)
+  variant[19] == 0 && (variant[18] = 0)
+  encoded = War1gusAI.encode_entity(War1gusAI.parse_state(v5_state(entities=[variant, goal])).entities[1])
+  @test encoded[changed] != features[changed]
+  @test encoded[1:13] == features[1:13]
+ end
 end
 
 @testset "reused inference storage preserves catalogs and current weights" begin
  policy = War1gusAI.create_policy(seed=29)
  workspace = War1gusAI.InferenceWorkspace()
- entities = [v3_entity(slot=index, relation=index % 3 + 1, hp=index * 7) for index in 1:48]
- candidates = Vector{UInt32}[v3_candidate()]
+ entities = [v5_entity(slot=index, relation=index % 3 + 1, hp=index * 7) for index in 1:48]
+ candidates = Vector{UInt32}[v5_candidate()]
  append!(candidates, [
-  v3_candidate(
-   kind=index % 18 + 1, actor=index % 49, target=(index * 7) % 49,
-   x=index % 128, bootstrap=index - 256,
-  ) for index in 1:511
+  v5_candidate(kind=index % 18 + 1, actor=index % 49, target=(index * 7) % 49,
+   x=index % 128, bootstrap=index - 256, actor_mask=index % 18 + 1 == 13 ? 1 : 0) for index in 1:511
  ])
- large = War1gusAI.parse_state(v3_state(; entities, candidates))
- small = War1gusAI.parse_state(v3_state(candidates=[
-  v3_candidate(), v3_candidate(kind=6, actor=1, target=1, bootstrap=100),
+ large = War1gusAI.parse_state(v5_state(; entities, candidates))
+ small = War1gusAI.parse_state(v5_state(candidates=[
+  v5_candidate(), v5_candidate(kind=6, actor=1, target=1, bootstrap=100),
  ]))
- cargo_worker = v3_entity(relation=0)
+ cargo_worker = v5_entity(relation=0)
  cargo_worker[11] = 16 * 20
  cargo_worker[12] = 18
  cargo_worker[13] = 3 + 256 * 50
  cargo_worker[14] = 256 * 60 + 4
- cargo = War1gusAI.parse_state(v3_state(entities=[cargo_worker], candidates=[
-  v3_candidate(), v3_candidate(kind=6, actor=1, target=1),
+ cargo = War1gusAI.parse_state(v5_state(entities=[cargo_worker], candidates=[
+  v5_candidate(), v5_candidate(kind=6, actor=1, target=1),
  ]))
- empty = War1gusAI.parse_state(v3_state(
-  entities=Vector{UInt32}[], candidates=[v3_candidate(), v3_candidate()],
- ))
+ empty = War1gusAI.parse_state(v5_state(entities=Vector{UInt32}[], candidates=[v5_candidate(), v5_candidate()],))
  # Grow, shrink, clear entity references, then grow again without stale columns.
  for observation in (large, small, cargo, empty, large)
   expected_scores, expected_value = War1gusAI._policy_forward(policy, observation)
@@ -674,10 +702,10 @@ end
   @test argmax(scores) == argmax(expected_scores)
  end
  @test War1gusAI.select_action(policy, empty) == 0
- tied = War1gusAI.parse_state(v3_state(
-  entities=Vector{UInt32}[], candidates=[v3_candidate() for _ in 1:511],
- ))
- @test War1gusAI.select_action(policy, tied) == 0
+ tied = War1gusAI.parse_state(v5_state(entities=Vector{UInt32}[], candidates=[v5_candidate() for _ in 1:511],))
+ tie_policy = War1gusAI.create_policy(seed=29)
+ fill!(tie_policy.score_head.layers[2].weight, 0.0f0)
+ @test War1gusAI.select_action(tie_policy, tied) == 0
 
  # PPO publication and frozen opponents must use their current weights.
  replacement = War1gusAI.create_policy(seed=41)
@@ -690,7 +718,7 @@ end
 end
 
 @testset "GAE targets and normalized trajectory PPO" begin
- state = v3_state(candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
+ state = v5_state(candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
  observation = War1gusAI.parse_state(state)
  trainer = War1gusAI.create_trainer(
   mode=War1gusAI.MODE_TRAIN,
@@ -773,10 +801,11 @@ end
    checkpoint_every=1,
   )
   stages = [
-   v3_state(player=4, cycle=100, candidates=[v3_candidate(), v3_candidate(kind=kind, actor=1, target=1, x=30, y=60)])
+   v5_state(player=4, cycle=100, candidates=[v5_candidate(),
+    v5_candidate(kind=kind, actor=1, target=1, x=30, y=60, actor_mask=kind == 13 ? 1 : 0)])
    for kind in 13:18
   ]
-  terminal = v3_state(player=4, cycle=100, candidates=Vector{UInt32}[], terminal_reward=1_000)
+  terminal = v5_state(player=4, cycle=100, candidates=Vector{UInt32}[], terminal_reward=1_000)
   before = model_state_snapshot(learner.policy)
 
   session = War1gusAI.ClientSession()
@@ -804,13 +833,7 @@ end
   open(legacy, "w") do io
    serialize(io, merge(payload, (catalog_version=4, reward_version=3)))
   end
-  migrated = War1gusAI.create_trainer(checkpoint_path=legacy, seed=99)
-  @test migrated.update_count == learner.update_count
-  @test Flux.state(migrated.policy) == payload.model_state
-  @test typeof(migrated.optimizer_state) == typeof(learner.optimizer_state)
-  War1gusAI.save_policy_checkpoint!(legacy, migrated.policy, migrated.optimizer_state, migrated.update_count)
-  migrated_payload = open(deserialize, legacy)
-  @test migrated_payload.model_state == payload.model_state
+  @test_throws ArgumentError War1gusAI.create_trainer(checkpoint_path=legacy, seed=99)
   incompatible = joinpath(directory, "incompatible.jls")
   open(incompatible, "w") do io
    serialize(io, merge(payload, (catalog_version=3,)))
@@ -839,8 +862,8 @@ end
    checkpoint_every=100,
   )
   session = War1gusAI.ClientSession()
-  live = v3_state(player=9, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
-  terminal = v3_state(player=9, candidates=Vector{UInt32}[], terminal_reward=-1_000)
+  live = v5_state(player=9, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
+  terminal = v5_state(player=9, candidates=Vector{UInt32}[], terminal_reward=-1_000)
   War1gusAI.process_step!(trainer, session, UInt32(0), Int32(0), live)
   @test_throws ArgumentError War1gusAI.process_terminal!(trainer, session, UInt32(1), Int32(-1_000), live)
   @test_throws ArgumentError War1gusAI.process_terminal!(trainer, session, UInt32(1), Int32(-1_000), terminal[1:end-1])
@@ -875,12 +898,12 @@ end
   training = War1gusAI.ClientSession()
   partial = War1gusAI.ClientSession()
   during_update = War1gusAI.ClientSession()
-  live = v3_state(player=13, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
-  terminal = v3_state(player=13, candidates=Vector{UInt32}[], terminal_reward=99)
-  partial_live = v3_state(player=14, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=1, actor=1)])
-  partial_terminal = v3_state(player=14, candidates=Vector{UInt32}[], terminal_reward=7)
-  concurrent_live = v3_state(player=15, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=1, actor=1)])
-  concurrent_terminal = v3_state(player=15, candidates=Vector{UInt32}[], terminal_reward=8)
+  live = v5_state(player=13, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
+  terminal = v5_state(player=13, candidates=Vector{UInt32}[], terminal_reward=99)
+  partial_live = v5_state(player=14, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=1, actor=1)])
+  partial_terminal = v5_state(player=14, candidates=Vector{UInt32}[], terminal_reward=7)
+  concurrent_live = v5_state(player=15, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=1, actor=1)])
+  concurrent_terminal = v5_state(player=15, candidates=Vector{UInt32}[], terminal_reward=8)
 
   War1gusAI.process_step!(trainer, partial, UInt32(0), Int32(0), partial_live)
   War1gusAI.process_step!(trainer, partial, UInt32(1), Int32(1), partial_live)
@@ -937,8 +960,8 @@ end
   )
   trainer.entropy_coefficient = Float32(NaN)
   session = War1gusAI.ClientSession()
-  live = v3_state(player=15, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
-  terminal = v3_state(player=15, candidates=Vector{UInt32}[], terminal_reward=-5)
+  live = v5_state(player=15, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
+  terminal = v5_state(player=15, candidates=Vector{UInt32}[], terminal_reward=-5)
 
   War1gusAI.start_event_logger!(path=log_path, stdout_io=devnull, mirror_to_stdout=false)
   try
@@ -974,10 +997,10 @@ end
   )
   first = War1gusAI.ClientSession()
   second = War1gusAI.ClientSession()
-  first_live = v3_state(player=10, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
-  second_live = v3_state(player=11, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=1, actor=1)])
-  first_terminal = v3_state(player=10, candidates=Vector{UInt32}[], terminal_reward=101)
-  second_terminal = v3_state(player=11, candidates=Vector{UInt32}[], terminal_reward=202)
+  first_live = v5_state(player=10, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
+  second_live = v5_state(player=11, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=1, actor=1)])
+  first_terminal = v5_state(player=10, candidates=Vector{UInt32}[], terminal_reward=101)
+  second_terminal = v5_state(player=11, candidates=Vector{UInt32}[], terminal_reward=202)
 
   withenv("WAR1GUS_AI_VERBOSE_LOG" => "1") do
    War1gusAI.start_event_logger!(; path=log_path, stdout_io=devnull)
@@ -1027,8 +1050,8 @@ end
    checkpoint_every=100,
   )
   session = War1gusAI.ClientSession()
-  live = v3_state(player=12, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
-  terminal = v3_state(player=12, candidates=Vector{UInt32}[], terminal_reward=17)
+  live = v5_state(player=12, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
+  terminal = v5_state(player=12, candidates=Vector{UInt32}[], terminal_reward=17)
 
   withenv("WAR1GUS_AI_VERBOSE_LOG" => nothing) do
    War1gusAI.start_event_logger!(path=log_path, stdout_io=devnull, mirror_to_stdout=false)
@@ -1068,8 +1091,8 @@ end
 
   train_session = War1gusAI.ClientSession()
   opponent_session = War1gusAI.ClientSession()
-  train_state = v3_state(player=0, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=1, actor=1)])
-  opponent_state = v3_state(player=1, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
+  train_state = v5_state(player=0, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=1, actor=1)])
+  opponent_state = v5_state(player=1, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
   @test War1gusAI.process_step!(trainer, train_session, UInt32(0), Int32(0), train_state) in 0:1
   @test War1gusAI.process_step!(trainer, opponent_session, UInt32(0), Int32(0), opponent_state) in 0:1
   @test train_session.trainable
@@ -1080,10 +1103,8 @@ end
   frozen = opponent_session.frozen_policy::War1gusAI.AiPolicy
   fill!(frozen.score_head.layers[2].weight, 0.0f0)
   fill!(frozen.score_head.layers[2].bias, 0.0f0)
-  actor_state = v3_state(
-   player=1, entities=[v3_entity(slot=1)],
-   candidates=[v3_candidate(), v3_candidate(kind=13, actor=1)],
-  )
+  actor_state = v5_state(player=1, entities=[v5_entity(slot=1)],
+   candidates=[v5_candidate(), v5_candidate(kind=13, actor=1, actor_mask=1)],)
   choices = Set(War1gusAI.process_step!(
    trainer, opponent_session, UInt32(sequence), Int32(0), actor_state,
   ) for sequence in 1:32)
@@ -1111,10 +1132,8 @@ end
   snapshot = only(trainer.league_snapshots)
   train_session = War1gusAI.ClientSession()
   opponent_session = War1gusAI.ClientSession()
-  biased_state = player -> v3_state(
-   player=player, entities=[v3_entity(slot=1)],
-   candidates=[v3_candidate(bootstrap=12_000), v3_candidate(kind=13, actor=1)],
-  )
+  biased_state = player -> v5_state(player=player, entities=[v5_entity(slot=1)],
+   candidates=[v5_candidate(bootstrap=12_000), v5_candidate(kind=13, actor=1, actor_mask=1)],)
   train_state, opponent_state = biased_state(0), biased_state(1)
   @test War1gusAI.candidate_scores(policy, War1gusAI.parse_state(train_state))[1] -
         War1gusAI.candidate_scores(policy, War1gusAI.parse_state(train_state))[2] ≈ 12.0f0
@@ -1175,7 +1194,7 @@ end
   @test !isempty(tempered_train.fragment)
   @test isempty(tempered_opponent.fragment)
 
-  single_wait = player -> v3_state(player=player, candidates=[v3_candidate(bootstrap=12_000)])
+  single_wait = player -> v5_state(player=player, candidates=[v5_candidate(bootstrap=12_000)])
   @test War1gusAI.process_step!(
    trainer, train_session, UInt32(32), Int32(0), single_wait(0),
   ) == 0
@@ -1310,9 +1329,9 @@ end
 
   train_session = War1gusAI.ClientSession()
   opponent_session = War1gusAI.ClientSession()
-  train_state = v3_state(player=0, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=1, actor=1)])
-  opponent_state = v3_state(player=1, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
-  terminal = v3_state(player=0, candidates=Vector{UInt32}[], terminal_reward=1_000)
+  train_state = v5_state(player=0, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=1, actor=1)])
+  opponent_state = v5_state(player=1, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
+  terminal = v5_state(player=0, candidates=Vector{UInt32}[], terminal_reward=1_000)
   @test War1gusAI.process_step!(evaluation, train_session, UInt32(0), Int32(0), train_state) in 0:1
   @test War1gusAI.process_step!(evaluation, opponent_session, UInt32(0), Int32(0), opponent_state) in 0:1
   @test train_session.trainable
@@ -1332,8 +1351,8 @@ end
   War1gusAI.save_checkpoint!(readonly)
   @test !ispath(read_only_path)
   readonly_session = War1gusAI.ClientSession()
-  readonly_live = v3_state(player=8, candidates=Vector{UInt32}[v3_candidate(), v3_candidate(kind=7, actor=1)])
-  readonly_terminal = v3_state(player=8, candidates=Vector{UInt32}[], terminal_reward=-1_000)
+  readonly_live = v5_state(player=8, candidates=Vector{UInt32}[v5_candidate(), v5_candidate(kind=7, actor=1)])
+  readonly_terminal = v5_state(player=8, candidates=Vector{UInt32}[], terminal_reward=-1_000)
   War1gusAI.process_step!(readonly, readonly_session, UInt32(0), Int32(0), readonly_live)
   War1gusAI.process_terminal!(readonly, readonly_session, UInt32(1), Int32(-1_000), readonly_terminal)
   @test readonly.update_count == 0
@@ -1343,35 +1362,123 @@ end
  end
 end
 
-@testset "v4 checkpoints reject legacy metadata" begin
+@testset "v7 checkpoints and explicit v6/v5/v4 migrations" begin
  mktempdir() do directory
   path = joinpath(directory, "trajectory.jls")
   trainer = War1gusAI.create_trainer(mode=War1gusAI.MODE_TRAIN, checkpoint_path=path, seed=41)
   War1gusAI.save_checkpoint!(trainer)
   payload = open(deserialize, path)
-  @test payload.version == War1gusAI.CHECKPOINT_VERSION
-  @test payload.protocol_version == 3
-  @test payload.header_words == 22
-  @test payload.entity_words == 14
-  @test payload.candidate_words == 12
-  @test payload.algorithm == War1gusAI.PPO_ALGORITHM
-  @test payload.catalog_version == War1gusAI.CATALOG_VERSION
-  for catalog_version in (4, 5, 6, 7, 8)
+  @test (payload.version, payload.protocol_version, payload.policy_version) == (7, 5, 5)
+  @test (payload.entity_words, payload.candidate_words) == (19, 13)
+  @test (payload.entity_features, payload.candidate_features) == (64, 115)
+  for incompatible in ((version=6,), (protocol_version=4,), (entity_words=14,),
+   (entity_features=52,), (catalog_version=9,), (policy_version=4,),
+   (candidate_words=12,), (candidate_features=90,))
    open(path, "w") do io
-    serialize(io, merge(payload, (catalog_version=catalog_version,)))
+    serialize(io, merge(payload, incompatible))
    end
-   restored = War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE, checkpoint_path=path)
-   @test restored.update_count == trainer.update_count
-   @test Flux.state(restored.policy) == payload.model_state
-   if catalog_version == 8
-    @test typeof(restored.optimizer_state) == typeof(trainer.optimizer_state)
-    War1gusAI.save_policy_checkpoint!(path, restored.policy, restored.optimizer_state, restored.update_count)
-    migrated = open(deserialize, path)
-    @test migrated.catalog_version == War1gusAI.CATALOG_VERSION
-    @test migrated.model_state == payload.model_state
-   end
+   @test_throws ArgumentError War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE, checkpoint_path=path)
   end
-
+  old_policy = War1gusAI.create_policy(seed=41)
+  old_entity = Flux.Dense(52 => War1gusAI.EMBED_DIM, tanh)
+  old_candidate = Flux.Dense(90 => War1gusAI.EMBED_DIM, tanh)
+  legacy_v6 = War1gusAI.AiPolicy(old_policy.header_encoder, old_entity,
+   old_candidate, old_policy.score_head, old_policy.value_head)
+  old_optimizer = Flux.setup(War1gusAI._ppo_optimizer(), legacy_v6)
+  warmup = Flux.withgradient(legacy_v6) do policy
+   sum(policy.entity_encoder(fill(0.5f0, 52))) +
+   sum(policy.candidate_encoder(fill(0.5f0, 90)))
+  end
+  Flux.update!(old_optimizer, legacy_v6, warmup.grad[1])
+  old_payload = merge(payload, (version=6, protocol_version=4, entity_features=52,
+   candidate_words=12, candidate_features=90, policy_version=4,
+   model_state=Flux.state(legacy_v6), optimizer_state=old_optimizer,
+   migration_source=(source="earlier", version=5)))
+  source_v6 = joinpath(directory, "source-v6.jls")
+  open(source_v6, "w") do io
+   serialize(io, old_payload)
+  end
+  source_bytes = read(source_v6)
+  @test_throws ArgumentError War1gusAI.create_trainer(
+   mode=War1gusAI.MODE_INFERENCE, checkpoint_path=source_v6)
+  destination = joinpath(directory, "migrated-v6.jls")
+  migration = War1gusAI.migrate_v6_checkpoint!(source_v6, destination)
+  @test migration.source_version == 6
+  @test !migration.inference_parity
+  @test migration.source_update_count == old_payload.update_count
+  @test read(source_v6) == source_bytes
+  @test_throws ArgumentError War1gusAI.migrate_v6_checkpoint!(source_v6, destination)
+  migrated = open(deserialize, destination)
+  @test (migrated.version, migrated.protocol_version, migrated.policy_version) == (7, 5, 5)
+  @test migrated.migration_source.source == abspath(source_v6)
+  @test migrated.migration_source.previous_migration_source == old_payload.migration_source
+  @test !migrated.migration_source.inference_parity
+  @test migrated.update_count == old_payload.update_count
+  @test same_optimizer_state(migrated.optimizer_state,
+   Flux.setup(War1gusAI._ppo_optimizer(), War1gusAI.create_policy(seed=0)))
+  restored = War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE, checkpoint_path=destination).policy
+  @test restored.entity_encoder.weight[:, 1:47] == old_entity.weight[:, 2:48]
+  @test all(iszero, restored.entity_encoder.weight[:, 48])
+  @test restored.entity_encoder.weight[:, 49:51] == old_entity.weight[:, 50:52]
+  @test all(iszero, restored.entity_encoder.weight[:, 52:64])
+  @test restored.candidate_encoder.weight[:, 1] == old_candidate.weight[:, 1]
+  @test restored.candidate_encoder.weight[:, 2:88] == old_candidate.weight[:, 4:90]
+  @test all(iszero, restored.candidate_encoder.weight[:, 89:115])
+  for layer in (:header_encoder, :score_head, :value_head)
+   @test getproperty(Flux.state(restored), layer) == getproperty(Flux.state(legacy_v6), layer)
+  end
+  @test restored.entity_encoder.bias == old_entity.bias
+  @test restored.candidate_encoder.bias == old_candidate.bias
+  for incompatible in ((catalog_version=9,), (entity_features=14,),
+   (candidate_features=12,), (optimizer_state=payload.optimizer_state,))
+   invalid = joinpath(directory, "invalid-v6.jls")
+   open(invalid, "w") do io
+    serialize(io, merge(old_payload, incompatible))
+   end
+   @test_throws ArgumentError War1gusAI.migrate_v6_checkpoint!(invalid,
+    joinpath(directory, "invalid-v6-output.jls"))
+  end
+  old_small_entity = Flux.Dense(14 => War1gusAI.EMBED_DIM, tanh)
+  legacy_v5 = War1gusAI.AiPolicy(old_policy.header_encoder, old_small_entity,
+   old_candidate, old_policy.score_head, old_policy.value_head)
+  v5_payload = Base.structdiff(merge(old_payload, (
+    version=5, protocol_version=3, entity_words=14,
+    model_state=Flux.state(legacy_v5),
+    optimizer_state=Flux.setup(War1gusAI._ppo_optimizer(), legacy_v5))),
+   NamedTuple{(:entity_features,)}((52,)))
+  source_v5 = joinpath(directory, "source-v5.jls")
+  open(source_v5, "w") do io
+   serialize(io, v5_payload)
+  end
+  migrated_v5 = joinpath(directory, "migrated-v5.jls")
+  @test !War1gusAI.migrate_v5_checkpoint!(source_v5, migrated_v5).inference_parity
+  restored_v5 = War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE,
+   checkpoint_path=migrated_v5).policy
+  @test restored_v5.entity_encoder.weight[:, 1:13] == old_small_entity.weight[:, 2:14]
+  @test all(iszero, restored_v5.entity_encoder.weight[:, 14:64])
+  @test restored_v5.candidate_encoder.weight[:, 1] == old_candidate.weight[:, 1]
+  @test restored_v5.candidate_encoder.weight[:, 2:88] == old_candidate.weight[:, 4:90]
+  small_candidate = Flux.Dense(12 => War1gusAI.EMBED_DIM, tanh)
+  legacy_v4 = War1gusAI.AiPolicy(old_policy.header_encoder, old_small_entity,
+   small_candidate, old_policy.score_head, old_policy.value_head)
+  v4_payload = Base.structdiff(merge(v5_payload, (
+    version=4, catalog_version=9, policy_version=3,
+    model_state=Flux.state(legacy_v4),
+    optimizer_state=Flux.setup(War1gusAI._ppo_optimizer(), legacy_v4))),
+   NamedTuple{(:candidate_features, :migration_source)}((90, nothing)))
+  source_v4 = joinpath(directory, "source-v4.jls")
+  open(source_v4, "w") do io
+   serialize(io, v4_payload)
+  end
+  migrated_v4 = joinpath(directory, "migrated-v4.jls")
+  @test !War1gusAI.migrate_checkpoint!(source_v4, migrated_v4).inference_parity
+  restored_v4 = War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE,
+   checkpoint_path=migrated_v4).policy
+  @test restored_v4.candidate_encoder.weight[:, 1] == small_candidate.weight[:, 1]
+  @test restored_v4.candidate_encoder.weight[:, 2:10] == small_candidate.weight[:, 4:12]
+  @test all(iszero, restored_v4.candidate_encoder.weight[:, 11:115])
+  @test restored_v4.entity_encoder.weight[:, 1:13] == old_small_entity.weight[:, 2:14]
+  @test all(iszero, restored_v4.entity_encoder.weight[:, 14:64])
   open(path, "w") do io
    serialize(io, (version=3, obsolete_checkpoint=true, update_count=0))
   end
@@ -1381,3 +1488,321 @@ end
   @test !ispath(path)
  end
 end
+
+@testset "semantic state is invariant to entity order and structural IDs" begin
+ entities = [v5_entity(slot=12, relation=0, role=1, hp=27, goal=2),
+  v5_entity(slot=29, relation=2, role=3, hp=73, goal=3),
+  v5_entity(slot=48, relation=1, role=2, hp=41, goal=1)]
+ candidates = [v5_candidate(),
+  v5_candidate(kind=6, actor=1, target=2, auxiliary=0x4001, bootstrap=10_000),
+  v5_candidate(kind=7, actor=2, target=3, auxiliary=0x1002, bootstrap=-10_000),
+  v5_candidate(kind=8, actor=3, target=1, auxiliary=0x8001, bootstrap=-10_000)]
+ original = War1gusAI.parse_state(v5_state(; entities, candidates))
+ # old index 1 -> new 3, 2 -> new 1, 3 -> new 2; physical slot
+ # renumbering is independent of that permutation.
+ old_to_new = (3, 1, 2)
+ permutation = (2, 3, 1)
+ reordered = [copy(entities[index]) for index in permutation]
+ for (index, entity) in enumerate(reordered)
+  entity[1] = UInt32((91, 14, 63)[index])
+  entity[17] = UInt32(old_to_new[Int(entity[17])])
+ end
+ remapped = [copy(candidate) for candidate in candidates]
+ for candidate in remapped
+  for field in (2, 3)
+   candidate[field] = iszero(candidate[field]) ? UInt32(0) : UInt32(old_to_new[Int(candidate[field])])
+  end
+ end
+ # Candidate catalog order is independent of entity order, too.
+ remapped = remapped[[1, 4, 2, 3]]
+ permuted = War1gusAI.parse_state(v5_state(entities=reordered, candidates=remapped))
+ policy = War1gusAI.create_policy(seed=789)
+ first_scores, first_value = War1gusAI._policy_forward(policy, original)
+ second_scores, second_value = War1gusAI._policy_forward(policy, permuted)
+ @test first_scores ≈ second_scores[[1, 3, 4, 2]] atol = 3f-5 rtol = 3f-5
+ @test first_value ≈ second_value atol = 3f-5 rtol = 3f-5
+ @test argmax(first_scores) == 2
+ @test argmax(second_scores) == 3
+ workspace = War1gusAI.InferenceWorkspace()
+ native_scores, native_value = War1gusAI._inference_forward!(workspace, policy, permuted)
+ @test native_scores ≈ second_scores atol = 3f-5 rtol = 3f-5
+ @test native_value ≈ second_value atol = 3f-5 rtol = 3f-5
+ @test workspace.entity_input[52:64, 3] == workspace.entity_input[1:13, 1]
+ @test workspace.entity_input[52:64, 1] == workspace.entity_input[1:13, 2]
+ step = War1gusAI.TrajectoryStep(permuted, 2, 0f0, 0f0, 0f0, false, UInt32(0))
+ batch = War1gusAI._pack_ppo_batch([step], Float32[0], Float32[1])
+ @test batch.entities[:, 1:3] == workspace.entity_input[:, 1:3]
+ gradient = Flux.withgradient(policy) do trained
+  War1gusAI._supervised_loss(trained, batch)
+ end
+ @test any(!iszero, @view gradient.grad[1].entity_encoder.weight[:, 52:64])
+end
+
+@testset "semantic candidate features preserve packed CPU gradients" begin
+ base = v5_candidate(kind=14, auxiliary=0x80010001, verb=23, gold=400, wood=200, ready=2)
+ alternate = v5_candidate(kind=14, auxiliary=0x00010001, verb=24, gold=800, wood=100, ready=2)
+ first_features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(base)))
+ other_features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(alternate)))
+ @test length(first_features) == length(other_features) == War1gusAI.CANDIDATE_FEATURE_COUNT == 115
+ @test first_features[6:9] ≈ Float32[23/32, 400/20_000, 200/20_000, 2/32] atol = 1f-7
+ @test first_features[10] == 0
+ @test first_features[11+14] == 1
+ @test sum(first_features[11:29]) == 1
+ @test first_features[29+23] == 1
+ @test sum(first_features[30:56]) == 1
+ @test first_features[56+1] == first_features[56+17] == first_features[56+32] == 1
+ @test other_features[56+32] == 0
+ @test all(iszero, first_features[89:115])
+ @test first_features != other_features
+ for (field, changed, feature_index) in ((8, UInt32(24), 30:56),
+  (9, UInt32(800), 7:7), (10, UInt32(300), 8:8),
+  (11, UInt32(4), 9:9), (4, UInt32(0x00010001), 57:88))
+  variant = copy(base)
+  variant[field] = changed
+  features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(variant)))
+  @test features[feature_index] != first_features[feature_index]
+ end
+ masked = v5_candidate(kind=13, actor=1, actor_mask=(1 << 1) | (1 << 26))
+ masked_features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(masked)))
+ @test sum(masked_features[89:115]) == 2
+ @test masked_features[90] == masked_features[115] == 1
+ @test masked_features[89] == 0
+ @test War1gusAI.encode_candidate(War1gusAI.CandidateObservation(
+  Tuple(v5_candidate(kind=13, actor=1, actor_mask=1))))[89:115] != masked_features[89:115]
+ @test first_features == War1gusAI.encode_candidate(War1gusAI.CandidateObservation(
+  Tuple(v5_candidate(kind=14, actor=913, target=572, auxiliary=0x80010001,
+   verb=23, gold=400, wood=200, ready=2))))
+ root_candidates(mask) = [v5_candidate(),
+  v5_candidate(kind=13, actor=1, actor_mask=mask), v5_candidate(kind=14, actor=1, verb=24)]
+ @test_throws ArgumentError War1gusAI.parse_state(v5_state(candidates=root_candidates(0)))
+ @test_throws ArgumentError War1gusAI.parse_state(v5_state(candidates=root_candidates(1 << 27)))
+ highest = War1gusAI.parse_state(v5_state(candidates=root_candidates(1 << 26)))
+ @test highest.candidates[2].words[13] == UInt32(1 << 26)
+ @test War1gusAI.encode_candidate(highest.candidates[2])[89+26] == 1f0
+ without_research = War1gusAI.parse_state(v5_state(candidates=root_candidates(1 << 26)))
+ with_research = War1gusAI.parse_state(v5_state(candidates=root_candidates((1 << 26) | (1 << 23))))
+ @test without_research.candidates[3].words == with_research.candidates[3].words
+ @test War1gusAI.encode_candidate(without_research.candidates[2])[89+23] == 0f0
+ @test War1gusAI.encode_candidate(with_research.candidates[2])[89+23] == 1f0
+ observation = War1gusAI.parse_state(v5_state(entities=[v5_entity(relation=0, role=3)],
+  candidates=[v5_candidate(), base, alternate],))
+ policy = War1gusAI.create_policy(seed=739)
+ score, _ = War1gusAI._policy_forward(policy, observation)
+ @test War1gusAI._inference_forward!(War1gusAI.InferenceWorkspace(), policy, observation)[1] ≈ score atol = 2f-5
+ step = War1gusAI.TrajectoryStep(observation, 1, 0f0, 0f0, 0f0, false, UInt32(0))
+ batch = War1gusAI._pack_ppo_batch([step], Float32[0], Float32[1])
+ @test size(batch.candidates) == (115, 3)
+ packed = Flux.withgradient(policy) do trained
+  War1gusAI._supervised_loss(trained, batch)
+ end
+ scalar = Flux.withgradient(policy) do trained
+  -Flux.logsoftmax(War1gusAI.candidate_scores(trained, observation))[2]
+ end
+ @test packed.val ≈ scalar.val atol = 2f-5
+ @test isnothing(packed.grad[1].value_head)
+ @test isnothing(scalar.grad[1].value_head)
+ for layer in (:header_encoder, :entity_encoder, :candidate_encoder)
+  actual, expected = getproperty(packed.grad[1], layer), getproperty(scalar.grad[1], layer)
+  @test actual.weight ≈ expected.weight atol = 3f-5 rtol = 3f-4
+  @test actual.bias ≈ expected.bias atol = 3f-5 rtol = 3f-4
+ end
+ for index in 1:2
+  actual = packed.grad[1].score_head.layers[index]
+  expected = scalar.grad[1].score_head.layers[index]
+  @test actual.weight ≈ expected.weight atol = 3f-5 rtol = 3f-4
+  @test actual.bias ≈ expected.bias atol = 3f-5 rtol = 3f-4
+ end
+ owned_building = v5_entity(relation=0, role=3)
+ owned_building[11] = UInt32(16 * 17 + 3)
+ @test War1gusAI.encode_entity(War1gusAI.EntityObservation(Tuple(owned_building)))[10] ==
+       17f0 / 32 + 3f0 / 512
+end
+
+@testset "offline stage, command, and actor-type sampler ignores coordinates and slots" begin
+ function make_sample(verb, argument, verb_id, actor, x, product_hash;
+  actor_hash=nothing, actor_position=1)
+  worker = v5_entity(slot=actor, relation=0)
+  actor_hash === nothing || (worker[2] = UInt32(actor_hash))
+  entities = actor_position == 1 ? [worker] : [v5_entity(slot=actor + 1, relation=0), worker]
+  state = v5_state(entities=entities, candidates=[
+   v5_candidate(),
+   v5_candidate(kind=14, actor=actor_position, auxiliary=product_hash, verb=verb_id, x=x),
+  ])
+  line = War1gusAI._event_line("war1gus-ai.demonstration", 0.0,
+   (stage="action", state=state, selected=1,
+    command=(actor=actor, verb=verb, argument=argument)))
+  return War1gusAI._demonstration_record(line, actor)
+ end
+ samples = [make_sample("build-at", (type="unit-road-$(index % 16)",
+   x=index, y=index % 27), 19, index, index, UInt32(index * 104729)) for index in 1:64]
+ push!(samples, make_sample("resource", 19, 15, 65, 5, UInt32(0x10203040)))
+ push!(samples, make_sample("resource-location", [35, 15], 11, 66, 35, UInt32(0x90807060)))
+ sampler = War1gusAI._demonstration_sampler(samples)
+ selected = War1gusAI._sample_demonstrations(sampler, MersenneTwister(712), 9000)
+ frequency = Dict(verb => count(index -> samples[index].command_verb == verb, selected)
+                  for verb in ("build-at", "resource", "resource-location"))
+ @test all(verb -> 2700 < frequency[verb] < 3300, keys(frequency))
+ build_draws = [index for index in selected if samples[index].command_verb == "build-at"]
+ @test all(product -> 100 < count(index -> samples[index].command_identity == repr(product),
+                       build_draws) < 280,
+  ("unit-road-$index" for index in 0:15))
+ common_hash, rare_hash = UInt32(0x54120399), UInt32(0x541203aa)
+ actor_type_sample = sample -> begin
+  actor_ref = Int(sample.observation.candidates[sample.selected+1].words[2])
+  actor_ref == 0 ? nothing : sample.observation.entities[actor_ref].words[2]
+ end
+ capability_samples = [make_sample("build-at", (type="unit-road", x=index, y=index % 19),
+  19, 200 + index, index, UInt32(index * 104729); actor_hash=common_hash) for index in 1:80]
+ push!(capability_samples, make_sample("build-at", (type="unit-road", x=91, y=11),
+  19, 999, 91, UInt32(0x87654321); actor_hash=common_hash, actor_position=2))
+ push!(capability_samples, make_sample("build-at", (type="unit-road", x=92, y=12),
+  19, 1001, 92, UInt32(0x12345678); actor_hash=rare_hash))
+ @test actor_type_sample(capability_samples[1]) ==
+       actor_type_sample(capability_samples[81]) == common_hash
+ @test capability_samples[1].observation.entities[1].words[1] !=
+       capability_samples[81].observation.entities[2].words[1]
+ capability_draws = War1gusAI._sample_demonstrations(
+  War1gusAI._demonstration_sampler(capability_samples), MersenneTwister(712), 9000)
+ rare_draws = count(index -> actor_type_sample(capability_samples[index]) == rare_hash,
+  capability_draws)
+ @test 4200 < rare_draws < 4800
+ @test 4200 < length(capability_draws) - rare_draws < 4800
+ # The second actor reference shares the common type bucket despite its new slot.
+ @test 15 < count(==(81), capability_draws) < 110
+ function make_actor_sample(verb, actor)
+  worker = v5_entity(slot=actor, relation=0)
+  worker[11] = UInt32(320) # Worker with an ongoing resource order.
+  state = v5_state(entities=[worker], candidates=[
+   v5_candidate(), v5_candidate(kind=13, actor=1, auxiliary=UInt32(actor * 65537), actor_mask=1),
+  ])
+  line = War1gusAI._event_line("war1gus-ai.demonstration", 0.0,
+   (stage="actor", state=state, selected=verb == "wait" ? 0 : 1,
+    command=(actor=actor, verb=verb, argument=nothing)))
+  return War1gusAI._demonstration_record(line, actor)
+ end
+ actor_samples = [make_actor_sample(verb, index + 100) for (index, verb) in enumerate(vcat(
+  fill("wait", 1000), fill("build-at", 40), fill("resource", 10), fill("resource-location", 10),
+ ))]
+ both_stages = vcat(samples, actor_samples)
+ stage_sampler = War1gusAI._demonstration_sampler(both_stages)
+ draws = War1gusAI._sample_demonstrations(stage_sampler, MersenneTwister(712), 18000)
+ actor_draws = [index for index in draws if both_stages[index].stage == "actor"]
+ action_draws = [index for index in draws if both_stages[index].stage == "action"]
+ @test 8400 < length(actor_draws) < 9600
+ @test 0.47 < count(index -> both_stages[index].selected == 0, actor_draws) /
+              length(actor_draws) < 0.53
+ @test all(verb -> 0.30 < count(index -> both_stages[index].command_verb == verb, action_draws) /
+                          length(action_draws) < 0.37,
+  ("build-at", "resource", "resource-location"))
+ @test all(verb -> 0.14 < count(index -> both_stages[index].command_verb == verb, actor_draws) /
+                          length(actor_draws) < 0.19,
+  ("build-at", "resource", "resource-location"))
+ for (pool, selected) in ((actor_samples[1:1000], 0), (actor_samples[1001:end], 1))
+  single_class = War1gusAI._sample_demonstrations(
+   War1gusAI._demonstration_sampler(pool), MersenneTwister(712), 1000)
+  @test all(index -> pool[index].selected == selected, single_class)
+ end
+ partition_samples = vcat(capability_samples, samples[65:66], actor_samples[1:1])
+ for seed in (3, 19, 712)
+  training, validation = War1gusAI._demonstration_partition(
+   partition_samples, MersenneTwister(seed), 0.25)
+  @test !isempty(validation)
+  @test length(training) + length(validation) == length(partition_samples)
+  @test count(sample -> actor_type_sample(sample) == rare_hash, training) == 1
+  @test all(sample -> sample.stage == "action" &&
+                       sample.command_verb == "build-at" &&
+                       actor_type_sample(sample) == common_hash, validation)
+  @test any(sample -> sample.stage == "action" &&
+                       sample.command_verb == "build-at" &&
+                       actor_type_sample(sample) == common_hash, training)
+  @test all(sample -> any(original -> original == sample, training),
+   partition_samples[82:end])
+ end
+ for (kind, expected_stage) in zip(13:17, ("actor", "action", "entity", "x", "y"))
+  state = v5_state(candidates=[v5_candidate(), v5_candidate(kind=kind, actor=1,
+   actor_mask=kind == 13 ? 1 : 0)])
+  line = War1gusAI._event_line("war1gus-ai.demonstration", 0.0,
+   (state=state, selected=1))
+  @test War1gusAI._demonstration_record(line, kind).stage == expected_stage
+ end
+ wait_only = War1gusAI._event_line("war1gus-ai.demonstration", 0.0,
+  (state=v5_state(candidates=[v5_candidate()]), selected=0))
+ @test War1gusAI._demonstration_record(wait_only, 1).stage == "actor"
+end
+
+@testset "offline fit learns recorded full-catalog selections without promoting source" begin
+ mktempdir() do directory
+  source = joinpath(directory, "migrated.jls")
+  output = joinpath(directory, "fitted.jls")
+  corpus = joinpath(directory, "demonstrations.jsonl")
+  initial = War1gusAI.create_policy(seed=22)
+  fill!(initial.score_head.layers[2].weight, 0f0)
+  fill!(initial.score_head.layers[2].bias, 0f0)
+  legacy = War1gusAI.AiPolicy(initial.header_encoder,
+   Flux.Dense(14 => War1gusAI.EMBED_DIM, tanh),
+   Flux.Dense(12 => War1gusAI.EMBED_DIM, tanh),
+   initial.score_head, initial.value_head)
+  legacy_payload = merge(War1gusAI.checkpoint_payload(initial,
+    Flux.setup(War1gusAI._ppo_optimizer(), initial), 37),
+   (version=4, protocol_version=3, entity_words=14, candidate_words=12,
+    catalog_version=9, policy_version=3,
+    model_state=Flux.state(legacy), optimizer_state=Flux.setup(War1gusAI._ppo_optimizer(), legacy)))
+  old_source = joinpath(directory, "legacy.jls")
+  open(old_source, "w") do io
+   serialize(io, Base.structdiff(legacy_payload,
+    NamedTuple{(:entity_features, :candidate_features, :migration_source)}((52, 90, nothing))))
+  end
+  War1gusAI.migrate_v4_checkpoint!(old_source, source)
+  source_bytes = read(source)
+  state = v5_state(entities=Vector{UInt32}[], candidates=[
+   v5_candidate(), v5_candidate(kind=14, verb=23, auxiliary=UInt32(0x80000001)),
+  ])
+  observation = War1gusAI.parse_state(state)
+  @test War1gusAI.select_action(initial, observation) == 0
+  open(corpus, "w") do io
+   println(io, War1gusAI._event_line("unrelated", 0.0, (;)))
+   for _ in 1:24
+    println(io, War1gusAI._event_line("war1gus-ai.demonstration", 0.0,
+     (state=state, selected=1, command=(actor=1, verb="train", argument="unit-footman"),
+      demonstration_id="0:100:1")))
+   end
+  end
+  @test War1gusAI.read_demonstrations(corpus)[1].command_verb == "train"
+  @test War1gusAI.read_demonstrations(corpus)[1].command_identity == repr("unit-footman")
+  reordered = War1gusAI._event_line("war1gus-ai.demonstration", 0.0,
+   (command=(argument=(state=[0], selected=0, type="unit-footman"), verb="train", actor=1),
+    state=state, selected=1))
+  reordered_record = War1gusAI._demonstration_record(reordered, 1)
+  @test reordered_record.selected == 1
+  @test reordered_record.observation.header == observation.header
+  @test reordered_record.command_verb == "train"
+  @test occursin("unit-footman", reordered_record.command_identity)
+  @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, old_source, output)
+  @test !ispath(output)
+  report = War1gusAI.fit_demonstrations!(corpus, source, output;
+   epochs=8, batch_size=4, seed=51, learning_rate=0.01f0)
+  @test report.source_update_count == 37
+  @test report.before.accuracy == 0
+  @test last(report.epochs).heldout.loss < report.before.loss
+  @test read(source) == source_bytes
+  @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, source, output)
+  fitted = War1gusAI.create_policy(seed=1)
+  War1gusAI.load_policy_checkpoint!(output, fitted, Flux.setup(War1gusAI._ppo_optimizer(), fitted))
+  @test War1gusAI.select_action(fitted, observation) == 1
+  @test Flux.state(fitted).value_head == Flux.state(initial).value_head
+  refined = joinpath(directory, "refined.jls")
+  output_bytes = read(output)
+  refinement = War1gusAI.fit_demonstrations!(corpus, output, refined;
+   epochs=1, batch_size=4, seed=53, learning_rate=0.001f0)
+  @test refinement.before.loss ≈ last(report.epochs).heldout.loss atol = 1f-4
+  @test read(output) == output_bytes
+  @test open(deserialize, refined).migration_source.version == 4
+  plain_source = joinpath(directory, "current-v5.jls")
+  plain_output = joinpath(directory, "current-v5-fitted.jls")
+  War1gusAI.save_policy_checkpoint!(plain_source, initial, Flux.setup(War1gusAI._ppo_optimizer(), initial), 37)
+  War1gusAI.fit_demonstrations!(corpus, plain_source, plain_output;
+   epochs=1, batch_size=4, seed=71)
+  @test isfile(plain_output)
+ end
+end
+
