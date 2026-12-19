@@ -375,7 +375,13 @@ end
    "STRATAGUS_UNBUFFERED_STDIO", "WAR1GUS_AI_PORT"]) ⊆
         Set(keys(first_environment))
   @test first_environment["WAR1GUS_AI_SEED"] == string(schedule[1].seed)
-  @test first_environment["WAR1GUS_AI_BINARY"] == joinpath(dirname(train.rollout_config), "build", "bin", "War1gusAI")
+  withenv("WAR1GUS_AI_BINARY" => nothing) do
+   @test ai_binary_path(train) == joinpath(dirname(train.rollout_config), "result", "bin", "War1gusAI")
+  end
+  withenv("WAR1GUS_AI_BINARY" => joinpath(data_dir, "custom-ai")) do
+   _, overrides, _ = build_match_command(train, schedule[1])
+   @test overrides["WAR1GUS_AI_BINARY"] == joinpath(data_dir, "custom-ai")
+  end
   @test first_environment["WAR1GUS_AI_CHECKPOINT"] == checkpoint
   @test first_environment["WAR1GUS_AI_LEAGUE_DIR"] == joinpath(dirname(checkpoint), "league")
   @test first_environment["WAR1GUS_AI_SNAPSHOT"] == snapshot

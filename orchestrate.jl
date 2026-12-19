@@ -256,7 +256,10 @@ end
 
 training_league_dir(options) = joinpath(dirname(training_checkpoint(options)), "league")
 
-ai_binary_path(options) = joinpath(dirname(options.rollout_config), "build", "bin", "War1gusAI")
+function ai_binary_path(options)
+ path = get(ENV, "WAR1GUS_AI_BINARY", "")
+ return isempty(path) ? joinpath(dirname(options.rollout_config), "result", "bin", "War1gusAI") : abspath(path)
+end
 
 function reset_training_state!(options)
  options.mode == "train" && options.reset || return nothing

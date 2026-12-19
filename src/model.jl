@@ -707,9 +707,7 @@ end
 function default_checkpoint_path()::String
  configured = strip(get(ENV, "WAR1GUS_AI_CHECKPOINT", ""))
  !isempty(configured) && return configured
- state_home = get(ENV, "XDG_STATE_HOME", "")
- root = isempty(state_home) ? joinpath(homedir(), ".local", "state") : state_home
- return joinpath(root, "war1gus", "trajectory_ppo.jls")
+ return joinpath(state_directory(), "trajectory_ppo.jls")
 end
 
 function checkpoint_payload(policy::AiPolicy, optimizer_state, update_count::Integer; migration_source=nothing)

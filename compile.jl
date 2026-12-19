@@ -8,7 +8,8 @@ incremental = "--incremental" in ARGS
   ".",
   "build",
   force=true,
-  cpu_target="native",
+  cpu_target="generic",
+  include_lazy_artifacts=true,
   precompile_execution_file="precompile.jl",
   incremental=incremental,
 )

@@ -3,6 +3,7 @@ import gzip
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,13 @@ HERE = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("curriculum", HERE / "curriculum.py")
 CURRICULUM = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CURRICULUM)
+
+
+def lua51():
+    path = shutil.which("lua5.1") or shutil.which("lua")
+    if not path or subprocess.run([path, "-e", "assert(_VERSION == 'Lua 5.1')"], capture_output=True).returncode:
+        pytest.skip("Lua 5.1 is unavailable")
+    return path
 
 
 def demonstration(cycle, identity, selected=1, stage=None, verb=None, actor=28):
@@ -1629,9 +1637,7 @@ def test_prefix_rejects_invalid_modes_bounds_and_checkpoint_before_launch(
 
 def test_model_prefix_handoff_normalizes_invalid_or_protected_actor(
         monkeypatch):
-    lua = CURRICULUM.ROOT / "stratagus/build/lua/src/lua-build/lua51"
-    if not lua.is_file():
-        pytest.skip("repository-built Lua 5.1 is unavailable")
+    lua = lua51()
     monkeypatch.setenv("WAR1GUS_AI_COLLECT_DEMONSTRATIONS", "1")
     monkeypatch.setenv("WAR1GUS_AI_PREFIX_CYCLES", "10")
     script = """
@@ -1697,11 +1703,8 @@ def test_model_prefix_handoff_normalizes_invalid_or_protected_actor(
 
 
 def test_teacher_attack_waits_for_matching_native_damage(monkeypatch):
-    lua = CURRICULUM.ROOT / "stratagus/build/lua/src/lua-build/lua51"
-    if not lua.is_file():
-        pytest.skip("repository-built Lua 5.1 is unavailable")
-    monkeypatch.setenv("CURRICULUM_TEST_LUA",
-                       str(CURRICULUM.ROOT / "scripts/ai/war1gus/curriculum.lua"))
+    lua = lua51()
+    monkeypatch.setenv("CURRICULUM_TEST_LUA", str(HERE / "curriculum.lua"))
     script = """
         GameCycle = 10
         Map = {Info = {MapWidth = 64, MapHeight = 64}}
@@ -1856,9 +1859,7 @@ def test_hybrid_repromotion_preserves_handoff_boundary_and_source(tmp_path):
 @pytest.mark.parametrize("newborn_dies", [False, True])
 def test_teacher_releases_proven_train_after_replacement_death_and_retries_timeout(
         monkeypatch, newborn_dies):
-    lua = CURRICULUM.ROOT / "stratagus/build/lua/src/lua-build/lua51"
-    if not lua.is_file():
-        pytest.skip("repository-built Lua 5.1 is unavailable")
+    lua = lua51()
     monkeypatch.setenv("CURRICULUM_TEST_LUA", str(HERE / "curriculum.lua"))
     monkeypatch.setenv("CURRICULUM_TEST_NEWBORN_DIES", "1" if newborn_dies else "0")
     script = """
@@ -2008,9 +2009,7 @@ def test_teacher_releases_proven_train_after_replacement_death_and_retries_timeo
 
 
 def test_teacher_summon_requires_matching_spell_and_caster_native_birth(monkeypatch):
-    lua = CURRICULUM.ROOT / "stratagus/build/lua/src/lua-build/lua51"
-    if not lua.is_file():
-        pytest.skip("repository-built Lua 5.1 is unavailable")
+    lua = lua51()
     monkeypatch.setenv("CURRICULUM_TEST_LUA", str(HERE / "curriculum.lua"))
     script = """
         GameCycle = 10

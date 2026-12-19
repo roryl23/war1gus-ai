@@ -14,10 +14,16 @@ mutable struct EventLogger
   task::Union{Nothing,Task}
 end
 
+function state_directory()::String
+  state_home = get(ENV, "XDG_STATE_HOME", "")
+  root = isempty(state_home) ? joinpath(homedir(), ".local", "state") : state_home
+  return joinpath(root, "war1gus")
+end
+
 """Return the JSON-lines log path, honoring an explicit environment override."""
 function default_log_path()::String
   path = get(ENV, "WAR1GUS_AI_LOG_PATH", "")
-  return isempty(path) ? joinpath(Sys.BINDIR, "War1gusAI.log") : path
+  return isempty(path) ? joinpath(state_directory(), "War1gusAI.log") : path
 end
 
 """Return whether verbose diagnostic logging is explicitly enabled."""
@@ -173,6 +179,7 @@ end
 
 function _write_event_lines!(logger::EventLogger)::Nothing
   file_io = try
+    mkpath(dirname(logger.path))
     open(logger.path, "a")
   catch error
     _report_file_error!(logger, "open", error)

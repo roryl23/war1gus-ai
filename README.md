@@ -2,8 +2,8 @@
 
 `war1gus-ai` is the experimental Julia/Flux opponent used by War1gus. This
 repository is intended to be checked out at `scripts/ai/war1gus` in a War1gus
-checkout. All commands below start from this AI-project directory, so generated
-state remains owned by this submodule.
+checkout. See [Build and play](#build-and-play) for the Nix setup for all
+three projects. Unless noted otherwise, commands start in this AI directory.
 
 ## Architecture
 
@@ -680,77 +680,190 @@ require the game build, shell launcher, or a GPU.
 
 ## Build and play
 
-The integration is Linux-focused. Build and extract War1gus, then enter this
-AI-project directory. From here, install the Julia dependencies, compile the AI
-application, and derive the enclosing War1gus root:
+Each repository has an independent flake for x86-64 Linux. Use Nix 2.27
+or newer with `nix-command` and `flakes` enabled. To enable them just for
+the current terminal:
 
 ```sh
-cd "$(git rev-parse --show-toplevel)"
+export NIX_CONFIG="${NIX_CONFIG:-}
+extra-experimental-features = nix-command flakes"
+```
+
+### War1gus: build and launch the game
+
+Start in the **War1gus root**, not this AI directory. For a fresh checkout,
+initialize the submodules once. Skip that step when working on uncommitted
+submodule changes. Nix only sees files tracked by Git in each repository.
+
+```sh
+git submodule update --init --recursive
+nix build
+nix run
+nix flake check
+```
+
+The default build provides `result/bin/war1gus` and `result/bin/war1tool`
+with the matching Stratagus engine and packaged AI. Nothing is installed
+system-wide and no build step updates branches or calls `sudo`. For the
+first launch, select your original Warcraft `DATA.WAR` or compatible GOG
+installer when prompted. Alternatively, run `nix run . -- /path/to/DATA.WAR`
+to extract and exit, then `nix run` to play. Keep original and extracted
+assets outside the checkout and Nix store.
+
+The launcher refreshes the packaged Lua scripts and maps on subsequent
+launches, preserving `scripts/wc1-config.lua`, extracted media and training
+state. The default data directory is `$XDG_DATA_HOME/stratagus/data.War1gus`
+(or `~/.local/share/stratagus/data.War1gus`). `WAR1GUS_DATA_DIR` overrides
+the **sync destination** for an already extracted data set; use `-d` when
+passing a custom data directory to the engine.
+
+To build individual components from War1gus without replacing `result`:
+
+```sh
+nix build --no-link .#stratagus
+nix build --no-link .#war1gus-ai
+nix build --no-link .#launcher   # engine, launcher and extractor, no Julia build
+nix run .#war1tool -- -h
+```
+
+### Stratagus: standalone engine
+
+From the **Stratagus root** (`stratagus/` in War1gus):
+
+```sh
+nix build
+nix flake check
+nix run . -- -d /absolute/path/to/extracted-data
+```
+
+The engine needs a data directory containing `scripts/stratagus.lua`.
+`result/bin` includes `stratagus`, `png2stratagus` and FreePats for MIDI.
+`result/include` provides the launcher headers. A standalone engine build
+uses its locked `third-party` input, not the local dependency checkout.
+
+### Incremental C++ builds and CLion
+
+From the **War1gus root**:
+
+```sh
+nix develop
+cmake -S . -B build/nix -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/nix
+build/nix/war1tool -V
+```
+
+With direnv installed, `direnv allow` in War1gus loads its shell automatically.
+For engine development, start a separate terminal at the **Stratagus root**:
+
+```sh
+git submodule update --init third-party
+nix develop
+cmake -S . -B build-nix -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-nix --target stratagus png2stratagus
+./build-nix/stratagus -d /absolute/path/to/extracted-data
+```
+
+Repeat the appropriate `cmake --build` command after edits. Use non-vendored
+CMake defaults; the engine shell supplies `TIMIDITY_CFG`. For CLion, run
+the following from each C++ repository root outside `nix develop`:
+
+```sh
+mkdir -p build
+nix print-dev-env > build/clion-env.sh
+nix develop -c bash -c 'type -P cmake ninja cc c++ gdb'
+```
+
+In **Settings → Build, Execution, Deployment → Toolchains**, create a
+separate System toolchain for each project. Select `build/clion-env.sh`
+under **Add environment → From file**. Set CMake, Ninja, C compiler, C++
+compiler and GDB to the printed paths, not `/usr/bin` or bundled tools.
+Choose that toolchain in a new Ninja CMake profile with a fresh build
+directory, then reset the cache and reload. Regenerate the environment and
+refresh the paths after dependency updates. For Stratagus, add `-d` and
+the extracted data path to the run configuration. Use `nix run` from
+War1gus for the complete game with the packaged AI and runtime sync.
+
+### Dependency updates and local overrides
+
+War1gus uses the checked-out flakes in `stratagus/` and `scripts/ai/war1gus/`.
+Git submodule commits pin their sources; both follow the parent Nixpkgs
+lock. Publish changes to each fork before publishing updated parent gitlinks.
+Use `nix flake update nixpkgs` for an intentional toolchain update. When
+changing Stratagus's `third-party` revision, update its URL in the engine
+flake and run `nix flake lock` there and in the parent.
+
+To try another checkout without editing the locks, from **War1gus**:
+
+```sh
+nix run --override-input stratagus path:/absolute/path/to/stratagus
+nix run --override-input war1gus-ai path:/absolute/path/to/war1gus-ai
+```
+
+Once both forks publish their flakes, the parent can instead pin GitHub
+directly: use `github:roryl23/stratagus/add-war1gus-ai` and
+`github:roryl23/war1gus-ai/main` as the input URLs, remove
+`self.submodules`, and run `nix flake lock` in War1gus.
+
+### War1gusAI: standalone server
+
+From the **War1gusAI root** (`scripts/ai/war1gus/` in War1gus), building
+or running the server doesn't require the game, engine, GPU or game assets.
+
+```sh
+nix build
+printf 'stop\n' | nix run . -- --host 127.0.0.1 --port 49871
+nix flake check
+nix develop
+```
+
+`nix build` creates `result/bin/War1gusAI`. `nix run` starts the same server;
+a `stop` line or end of input shuts it down. The flake check exercises that
+lifecycle with a temporary state directory. In `nix develop`, use `bash run.sh`
+to run edited Julia sources without rebuilding the application. The shell
+provides Julia, CMake, Python/pytest and Lua 5.1. Julia writes development
+caches to `.julia/` and reads packages from the same immutable depot as the
+application build. The complete Julia test suite above also needs War1gus maps.
+
+`nix build .#depot` fetches the pinned Julia 1.12.7 environment, including
+the `Manifest.toml` dependencies and Linux artifacts. The first download is
+large because it includes CUDA. PackageCompiler then runs offline with a
+generic x86-64 CPU target and CPU-only warmup. Changes to the model do not
+refetch the depot. After a dependency update, refresh the depot hash in
+`package.nix`: use `lib.fakeHash` for `outputHash`, build `.#depot`, then
+replace it with the reported `got` hash. If a package is newer than the
+pinned General registry snapshot, update its tree and fetch hash first.
+
+The project selects CUDA 12.9 even on builders without a GPU. NVIDIA training
+requires a compatible NVIDIA driver visible at runtime. AMDGPU.jl is optional
+and not in the default manifest. To use it on a supported ROCm system, run
+`julia --project=. -e 'using Pkg; Pkg.add("AMDGPU")'` in the development shell,
+refresh the depot hash for the changed manifest and rebuild the application.
+
+### Play and train with War1gus
+
+When this repository is checked out as the War1gus AI submodule, run the game
+from the enclosing repository as described [above](#war1gus-build-and-launch-the-game).
+The coordinator needs the matching engine's `SetFastForwardCycle` binding,
+synchronous socket readiness and native typed unit-mode save/load support.
+Building the AI alone cannot upgrade the engine.
+
+```sh
 AI_ROOT=$PWD
 WAR1GUS_ROOT=$(git rev-parse --show-superproject-working-tree)
-test -n "$WAR1GUS_ROOT" || {
-  printf '%s\n' 'war1gus-ai must be checked out as a War1gus submodule' >&2
-  exit 1
-}
-
-julia --project="$AI_ROOT" -e 'using Pkg; Pkg.instantiate()'
-bash "$AI_ROOT/build.sh"
+test -n "$WAR1GUS_ROOT" || exit 1
+(cd "$WAR1GUS_ROOT" && nix build && nix run)
 ```
 
-CUDA support is included in the Julia project. NVIDIA training requires a
-usable CUDA-capable GPU and driver; a CPU-only machine can still instantiate,
-build, play, and train with the same project. To enable AMD GPU training on
-supported Linux systems with ROCm and a supported GPU, install the optional
-AMDGPU.jl package before building (or rebuild the application afterward):
-
-```sh
-julia --project="$AI_ROOT" -e 'using Pkg; Pkg.add("AMDGPU")'
-bash "$AI_ROOT/build.sh"
-```
-
-`Pkg.add` changes the local project/dependency lockfile; an AMDGPU installation
-is not required for NVIDIA or CPU use. Rebuild the packaged application after
-changing GPU dependencies so its Julia image includes the selected backend.
-
-Rebuild both Stratagus and War1gus from this directory. The coordinator requires
-the current engine's `SetFastForwardCycle` binding and synchronous socket
-readiness support; compiling Julia alone does not update either. These root
-build stages install system-wide and may request `sudo`:
-
-```sh
-(cd "$WAR1GUS_ROOT" && bash build.sh Stratagus && bash build.sh War1gus)
-```
-
-For a local CMake build instead, configure War1gus with `STRATAGUS` pointing to
-the rebuilt engine executable and `STRATAGUS_INCLUDE_DIR` pointing to
-`"$WAR1GUS_ROOT/stratagus/gameheaders"`. An existing launcher can otherwise keep
-using an older installed engine even after the local engine is rebuilt.
-
-Native pending instant typed unit-mode save/load behavior also requires the
-updated engine; rebuilding the Julia policy binary alone cannot supply it.
-
-The full build and `build.sh War1gus` refresh source-owned Lua scripts and maps
-in the extracted data directory after installation. Set `WAR1GUS_DATA_DIR` to
-override the default `$XDG_DATA_HOME/stratagus/data.War1gus` (or
-`~/.local/share/stratagus/data.War1gus`); builds skip this step if extraction
-has not yet created `war1data`. Generated configuration, extracted Warcraft
-assets, and training state are not replaced.
 For isolated native invocations, resolve the engine, runtime (`-d`), startup
 script, AI binary, and checkpoint to absolute paths before changing the
 engine's working directory to the War1gus root. Stratagus resolves native
 resources relative to its current directory before processing `-d`; an
 absolute `-d` alone does not repair a launch from an unrelated cwd.
 
-Launch the game from its root so the Lua integration can resolve the submodule
-binary:
-
-```sh
-(cd "$WAR1GUS_ROOT" && ./build/war1gus)
-```
-
-Select `war1gus-ai` for a computer player. Lua launches
-`scripts/ai/war1gus/build/bin/War1gusAI` when it is available, then tries the
-installed game-data copy. Set `WAR1GUS_AI_BINARY` to use a different executable.
+Select `war1gus-ai` for a computer player. The game supplies its packaged
+server. The coordinator and `curriculum.py` default to this repository's
+`result/bin/War1gusAI`; `curriculum.py` also accepts `--binary` and `--engine`.
+Set `WAR1GUS_AI_BINARY` to override the executable for all three.
 The child process starts only when an AI player needs it and closes when the
 game ends. `--train` enables online training; `--reset-train` deliberately
 removes the selected checkpoint and its sibling league before training.
@@ -796,7 +909,7 @@ to make progress concurrently. An explicit environment value takes precedence;
 for example:
 
 ```sh
-JULIA_NUM_THREADS=4 "$AI_ROOT/build/bin/War1gusAI" --train
+JULIA_NUM_THREADS=4 "$AI_ROOT/result/bin/War1gusAI" --train
 ```
 
 The packaged launcher and `run.sh` also default `OPENBLAS_NUM_THREADS=1` when
@@ -918,7 +1031,7 @@ mkdir -p "$AI_ROOT/ai-training/runs"
 TRAIN_RUN_DIR="$(mktemp -d "$AI_ROOT/ai-training/runs/$(date -u +%Y%m%dT%H%M%S)-XXXXXX")"
 
 julia --project="$AI_ROOT" "$AI_ROOT/orchestrate.jl" train \
-  --launcher "$WAR1GUS_ROOT/build/war1gus" \
+  --launcher "$WAR1GUS_ROOT/result/bin/war1gus" \
   --data-dir "$WAR1GUS_DATA_DIR" \
   --rollout-config "$AI_ROOT/rollout.lua" \
   --map 'maps/Forest1AI-Observer(3).smp' \
@@ -997,7 +1110,7 @@ printf 'map\ttrain_player\tseed\n%s\t0\t904001\n%s\t1\t904002\n%s\t2\t904003\n%s
   'maps/4-middle-ground-AI-Observer(5).smp' > "$EVALUATION_RUN_DIR/schedule.tsv"
 
 julia --project="$AI_ROOT" "$AI_ROOT/orchestrate.jl" evaluate --fast-forward \
-  --launcher "$WAR1GUS_ROOT/build/war1gus" \
+  --launcher "$WAR1GUS_ROOT/result/bin/war1gus" \
   --data-dir "$EVALUATION_RUN_DIR/data" \
   --rollout-config "$AI_ROOT/rollout.lua" \
   --held-out-map 'maps/4-middle-ground-AI-Observer(5).smp' \
@@ -1131,5 +1244,6 @@ The shell expands this glob before `tail` starts, so it sees only match
 directories that exist when invoked; re-run it to include later matches. For a
 direct, non-coordinated AI launch, set `WAR1GUS_AI_LOG_PATH` to choose the JSON
 log file. When it is set, Julia writes events only to that file and does not
-mirror them to stdout; otherwise the application chooses its default log
-location.
+mirror them to stdout; otherwise the packaged application logs to
+`$XDG_STATE_HOME/war1gus/War1gusAI.log` (default
+`~/.local/state/war1gus/War1gusAI.log`) and mirrors events to stdout.

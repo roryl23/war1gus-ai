@@ -2590,8 +2590,9 @@ def main() -> int:
     parser.add_argument("--cycles", type=int, default=96000)
     parser.add_argument("--prefix-cycles", type=int, default=0,
                         help="Collect/match only: greedy model until this native cycle, then teacher at an actor root")
-    parser.add_argument("--engine", type=Path, default=ROOT / "stratagus/build/stratagus-dbg")
-    parser.add_argument("--binary", type=Path, default=ROOT / "scripts/ai/war1gus/build/bin/War1gusAI")
+    parser.add_argument("--engine", type=Path, default=ROOT / "stratagus/result/bin/stratagus")
+    parser.add_argument("--binary", type=Path,
+                        default=os.environ.get("WAR1GUS_AI_BINARY") or PACKAGE / "result/bin/War1gusAI")
     parser.add_argument("--reports", nargs="+", type=Path,
                         help="Capability reports for combine or original completed collection reports for repromote")
     parser.add_argument("--magic-spell", choices=sorted(

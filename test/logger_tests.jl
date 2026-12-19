@@ -191,12 +191,11 @@ Base.flush(::BlockingLoggerIO)::Nothing = nothing
 
 @testset "event logger default path" begin
   configured_path = joinpath(tempdir(), "custom-war1gus-ai.log")
-  fallback_path = joinpath(Sys.BINDIR, "War1gusAI.log")
-  withenv("WAR1GUS_AI_LOG_PATH" => nothing) do
-    @test War1gusAI.default_log_path() == fallback_path
+  withenv("WAR1GUS_AI_LOG_PATH" => nothing, "XDG_STATE_HOME" => tempdir()) do
+    @test War1gusAI.default_log_path() == joinpath(tempdir(), "war1gus", "War1gusAI.log")
   end
-  withenv("WAR1GUS_AI_LOG_PATH" => "") do
-    @test War1gusAI.default_log_path() == fallback_path
+  withenv("WAR1GUS_AI_LOG_PATH" => "", "XDG_STATE_HOME" => "") do
+    @test War1gusAI.default_log_path() == joinpath(homedir(), ".local", "state", "war1gus", "War1gusAI.log")
   end
   withenv("WAR1GUS_AI_LOG_PATH" => configured_path) do
     @test War1gusAI.default_log_path() == configured_path
