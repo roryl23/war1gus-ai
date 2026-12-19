@@ -33,13 +33,17 @@ end
 function read_exact(io::IO, count::Integer)::Union{Vector{UInt8},Nothing}
  count >= 0 || throw(ArgumentError("cannot read a negative byte count"))
  bytes = Vector{UInt8}(undef, count)
+ return _read_exact!(io, bytes) ? bytes : nothing
+end
+
+function _read_exact!(io::IO, bytes::Vector{UInt8})::Bool
  try
   read!(io, bytes)
  catch error
-  error isa EOFError && return nothing
+  error isa EOFError && return false
   rethrow()
  end
- return bytes
+ return true
 end
 
 @inline function decode_u32_be(bytes::AbstractVector{UInt8}, offset::Integer)::UInt32
@@ -57,7 +61,7 @@ function _read_words!(io::IO, words::Vector{UInt32}, first::Int, count::Int)::Bo
   error isa EOFError && return false
   rethrow()
  end
- for index in first:first+count-1
+ @inbounds for index in first:first+count-1
   words[index] = ntoh(words[index])
  end
  return true
@@ -70,13 +74,16 @@ end
 
 """Read one variable-length v5 step or terminal frame after its prefix has been consumed."""
 function decode_step_frame(io::IO, prefix::UInt8)::Union{StepFrame,Nothing}
+ return _decode_step_frame(io, prefix, Vector{UInt32}(undef, STATE_HEADER_WORDS))
+end
+
+function _decode_step_frame(io::IO, prefix::UInt8, header::Vector{UInt32})
  (prefix == STEP_PREFIX || prefix == END_PREFIX) || throw(ArgumentError("AI frame has an invalid prefix"))
- envelope = read_exact(io, 16)
- isnothing(envelope) && return nothing
- sequence = decode_u32_be(envelope, 1)
- reward = reinterpret(Int32, decode_u32_be(envelope, 5))
- word_count = Int(decode_u32_be(envelope, 9))
- frame_candidate_count = Int(decode_u32_be(envelope, 13))
+ _read_words!(io, header, 1, 4) || return nothing
+ sequence = header[1]
+ reward = reinterpret(Int32, header[2])
+ word_count = Int(header[3])
+ frame_candidate_count = Int(header[4])
  frame_candidate_count <= MAX_CANDIDATES ||
   throw(ArgumentError("AI frame has $frame_candidate_count candidates, exceeding the defensive cap of $MAX_CANDIDATES"))
  prefix == STEP_PREFIX && frame_candidate_count < 1 &&
@@ -87,12 +94,11 @@ function decode_step_frame(io::IO, prefix::UInt8)::Union{StepFrame,Nothing}
  word_count <= MAX_STATE_WORDS ||
   throw(ArgumentError("AI frame word count $word_count exceeds the protocol cap of $MAX_STATE_WORDS"))
 
- state = Vector{UInt32}(undef, STATE_HEADER_WORDS)
- _read_words!(io, state, 1, STATE_HEADER_WORDS) || return nothing
- state[1] == STATE_VERSION ||
-  throw(ArgumentError("unsupported AI state protocol version $(state[1])"))
- entity_count = Int(state[11])
- state_candidate_count = Int(state[12])
+ _read_words!(io, header, 1, STATE_HEADER_WORDS) || return nothing
+ header[1] == STATE_VERSION ||
+  throw(ArgumentError("unsupported AI state protocol version $(header[1])"))
+ entity_count = Int(header[11])
+ state_candidate_count = Int(header[12])
  entity_count <= MAX_ENTITY_COUNT ||
   throw(ArgumentError("AI state has $entity_count entities, exceeding the defensive cap of $MAX_ENTITY_COUNT"))
  state_candidate_count <= MAX_CANDIDATES ||
@@ -105,10 +111,11 @@ function decode_step_frame(io::IO, prefix::UInt8)::Union{StepFrame,Nothing}
  word_count == expected_words ||
   throw(ArgumentError("AI frame declares $word_count words, but its header requires $expected_words"))
 
- resize!(state, word_count)
+ # A Decision may retain this frame. Only the validated header is scratch.
+ state = Vector{UInt32}(undef, word_count)
+ copyto!(state, header)
  _read_words!(io, state, STATE_HEADER_WORDS + 1, word_count - STATE_HEADER_WORDS) || return nothing
- terminal = prefix == END_PREFIX
- validate_state(state; terminal, frame_candidate_count)
+ _validate_records(state, entity_count, state_candidate_count)
  return StepFrame(sequence, reward, state, frame_candidate_count)
 end
 
@@ -132,11 +139,11 @@ function handle_client(
   verbose_logging_enabled() &&
    log_event("network_request"; request_kind="init", protocol_version=Int(PROTOCOL_VERSION))
 
-  while true
-   prefix_bytes = read_exact(socket, 1)
-   isnothing(prefix_bytes) && return nothing
+  prefix_bytes = Vector{UInt8}(undef, 1)
+  header = Vector{UInt32}(undef, STATE_HEADER_WORDS)
+  while _read_exact!(socket, prefix_bytes)
    prefix = prefix_bytes[1]
-   frame = decode_step_frame(socket, prefix)
+   frame = _decode_step_frame(socket, prefix, header)
    isnothing(frame) && return nothing
    player = player_of(frame.state)
    session = lock(sessions_lock) do

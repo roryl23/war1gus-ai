@@ -46,4 +46,11 @@ end
  @test only(events)["path"] == "café/\U0001d11e"
  @test parse_json_object(json_value(only(events))) == only(events)
  @test_throws ArgumentError parse_json_object(raw"""{"invalid":"\ud800"}""")
+ @test parse_json_object(raw"""{"a":["","λ\u03bc\nz",0,4294967295,0.5,12e-2,-3]}""")["a"] ==
+       Any["", "λμ\nz", 0, 4294967295, 0.5, 0.12, -3]
+ for invalid in ("00", "01", "2x", "3.", "4e", "5e+")
+  @test_throws ArgumentError parse_json_object("{\"number\":$invalid}")
+ end
+ @test_throws OverflowError parse_json_object("{\"number\":$(big(typemax(Int)) + 1)}")
+ @test json_value([typemin(Int), typemax(Int)]) == "[$(typemin(Int)),$(typemax(Int))]"
 end

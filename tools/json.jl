@@ -4,7 +4,9 @@ include(joinpath(@__DIR__, "..", "src", "json.jl"))
 function write_json_value(io::IO, value)
  if value === nothing || (value isa AbstractFloat && !isfinite(value))
   write(io, "null")
- elseif value isa Union{Integer,AbstractFloat}
+ elseif value isa Integer
+  write_json_integer(io, value)
+ elseif value isa AbstractFloat
   print(io, value)
  elseif value isa AbstractString
   write(io, '"')

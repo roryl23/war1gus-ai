@@ -150,7 +150,10 @@ function validate_state(
   throw(ArgumentError("AI state has $expected_words words, exceeding the protocol cap of $MAX_STATE_WORDS"))
  length(state) == expected_words ||
   throw(ArgumentError("AI state has $(length(state)) words, expected $expected_words from its v5 counts"))
+ return _validate_records(state, entity_count, candidate_count)
+end
 
+function _validate_records(state::AbstractVector{<:Integer}, entity_count::Int, candidate_count::Int)
  for entity_index in 1:entity_count
   offset = STATE_HEADER_WORDS + (entity_index - 1) * ENTITY_WORDS
   resource = UInt32(state[offset+15])
@@ -299,8 +302,8 @@ ChainRulesCore.@non_differentiable _worker_range_feature(::UInt32)
   _bounded(words[9], 20_000), _bounded(words[10], 20_000), action_feature,
   worker ? _worker_cargo_feature(words[12]) : _bounded(words[12], 8),
   range_feature, phase_feature,
-  ntuple(index -> Float32(words[15] == UInt32(index)), 2)...,
-  ntuple(index -> Float32(!iszero(words[16] & (UInt32(1) << (index - 1)))), 32)...,
+  Float32(words[15] == 1), Float32(words[15] == 2),
+  ntuple(index -> Float32(!iszero(words[16] & (UInt32(1) << (index - 1)))), Val(32))...,
   Float32(!iszero(words[17])),
   Float32(!iszero(words[18]) && !iszero(words[19])),
   iszero(words[18]) ? 0.0f0 : _bounded(words[18] - UInt32(1), 256),
@@ -312,28 +315,67 @@ ChainRulesCore.@non_differentiable _entity_features(::EntityObservation)
 # Without the containing observation a goal ordinal cannot be resolved; state-level
 # inference and packed training fill the final thirteen dimensions by reference.
 encode_entity(entity::EntityObservation)::Vector{Float32} =
- vcat(collect(_entity_features(entity)), zeros(Float32, 13))
+ collect((_entity_features(entity)..., ntuple(_ -> 0.0f0, Val(13))...))
 
-@inline function _candidate_features(candidate::CandidateObservation)
- words = candidate.words
- base = (
-  _bounded(words[1], 13), _hashed_feature(words[4]), _bounded(words[5], 256),
-  _bounded(words[6], 256), _bounded(words[7], 128), _bounded(words[8], 32),
-  _bounded(words[9], 20_000), _bounded(words[10], 20_000), _bounded(words[11], 32),
-  _bounded(_signed_word(words[12]), 1_000),
- )
- kind = Int(words[1])
- verb = Int(words[8])
- return (
-  base...,
-  ntuple(index -> Float32(kind == index - 1), CANDIDATE_KIND_COUNT)...,
-  ntuple(index -> Float32(verb == index), CANDIDATE_VERB_COUNT)...,
-  ntuple(index -> Float32(!iszero(words[4] & (UInt32(1) << (index - 1)))), 32)...,
-  ntuple(index -> Float32(!iszero(words[13] & (UInt32(1) << (index - 1)))), CANDIDATE_VERB_COUNT)...,
- )
+@inline function _feature_column!(matrix::Matrix{Float32}, column::Int, features::NTuple{N,Float32}) where N
+ @inbounds for row in 1:N
+  matrix[row, column] = features[row]
+ end
+ return nothing
 end
 
-encode_candidate(candidate::CandidateObservation)::Vector{Float32} = collect(_candidate_features(candidate))
+# Resolve goals only after writing every entity: references may point forward
+# or form cycles, and their ordinals are local to this observation.
+function _entity_columns!(matrix::Matrix{Float32}, first_column::Int, entities::Vector{EntityObservation})
+ for (index, entity) in enumerate(entities)
+  _feature_column!(matrix, first_column + index - 1, _entity_features(entity))
+ end
+ for (index, entity) in enumerate(entities)
+  column = first_column + index - 1
+  goal = Int(entity.words[17])
+  goal == 0 || checkbounds(entities, goal)
+  @inbounds for row in 1:13
+   matrix[51+row, column] = goal == 0 ? 0.0f0 : matrix[row, first_column+goal-1]
+  end
+ end
+ return nothing
+end
+
+# Write the long one-hot and bit fields directly into their final column.
+@inline function _candidate_features!(output::AbstractVector{Float32}, candidate::CandidateObservation)
+ words = candidate.words
+ @inbounds begin
+  output[1] = _bounded(words[1], 13)
+  output[2] = _hashed_feature(words[4])
+  output[3] = _bounded(words[5], 256)
+  output[4] = _bounded(words[6], 256)
+  output[5] = _bounded(words[7], 128)
+  output[6] = _bounded(words[8], 32)
+  output[7] = _bounded(words[9], 20_000)
+  output[8] = _bounded(words[10], 20_000)
+  output[9] = _bounded(words[11], 32)
+  output[10] = _bounded(_signed_word(words[12]), 1_000)
+  for index in 1:CANDIDATE_KIND_COUNT
+   output[10+index] = Float32(words[1] == index - 1)
+  end
+  verb_offset = 10 + CANDIDATE_KIND_COUNT
+  for index in 1:CANDIDATE_VERB_COUNT
+   output[verb_offset+index] = Float32(words[8] == index)
+  end
+  argument_offset = verb_offset + CANDIDATE_VERB_COUNT
+  for bit in 0:31
+   output[argument_offset+bit+1] = Float32(!iszero(words[4] & (UInt32(1) << bit)))
+  end
+  for bit in 0:CANDIDATE_VERB_COUNT-1
+   output[argument_offset+32+bit+1] = Float32(!iszero(words[13] & (UInt32(1) << bit)))
+  end
+ end
+ return output
+end
+
+encode_candidate(candidate::CandidateObservation)::Vector{Float32} =
+ _candidate_features!(Vector{Float32}(undef, CANDIDATE_FEATURE_COUNT), candidate)
+ChainRulesCore.@non_differentiable encode_candidate(::CandidateObservation)
 
 # The workspace owns all batch storage. It is not part of Flux.@layer (or any checkpoint),
 # and a session never shares it with another session or the PPO worker.
@@ -345,11 +387,11 @@ mutable struct InferenceWorkspace
  entity_context::Vector{Float32}
  global_context::Vector{Float32}
  candidate_input::Matrix{Float32}
- candidate_embedding::Matrix{Float32}
  score_input::Matrix{Float32}
  score_base::Vector{Float32}
  hidden::Matrix{Float32}
  scores::Vector{Float32}
+ log_probabilities::Vector{Float32}
  value_input::Vector{Float32}
  value_hidden::Vector{Float32}
 end
@@ -358,10 +400,10 @@ InferenceWorkspace() = InferenceWorkspace(
  Vector{Float32}(undef, STATE_HEADER_WORDS), Vector{Float32}(undef, EMBED_DIM),
  Matrix{Float32}(undef, ENTITY_FEATURE_COUNT, 0), Matrix{Float32}(undef, EMBED_DIM, 0),
  zeros(Float32, EMBED_DIM), Vector{Float32}(undef, EMBED_DIM),
- Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, 0), Matrix{Float32}(undef, EMBED_DIM, 0),
+ Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, 0),
  Matrix{Float32}(undef, 3 * EMBED_DIM, 0), Vector{Float32}(undef, HIDDEN_DIM),
  Matrix{Float32}(undef, HIDDEN_DIM, 0),
- Float32[], Vector{Float32}(undef, 2 * EMBED_DIM), Vector{Float32}(undef, HIDDEN_DIM),
+ Float32[], Float32[], Vector{Float32}(undef, 2 * EMBED_DIM), Vector{Float32}(undef, HIDDEN_DIM),
 )
 
 function _size_workspace!(workspace::InferenceWorkspace, entity_count::Int, candidate_count::Int)
@@ -373,7 +415,6 @@ function _size_workspace!(workspace::InferenceWorkspace, entity_count::Int, cand
  if candidate_count > size(workspace.candidate_input, 2)
   capacity = max(candidate_count, max(16, 2 * size(workspace.candidate_input, 2)))
   workspace.candidate_input = Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, capacity)
-  workspace.candidate_embedding = Matrix{Float32}(undef, EMBED_DIM, capacity)
   workspace.score_input = Matrix{Float32}(undef, 3 * EMBED_DIM, capacity)
   workspace.hidden = Matrix{Float32}(undef, HIDDEN_DIM, capacity)
   resize!(workspace.scores, capacity)
@@ -381,23 +422,8 @@ function _size_workspace!(workspace::InferenceWorkspace, entity_count::Int, cand
  return nothing
 end
 
-@inline function _feature_column!(matrix::Matrix{Float32}, column::Int, features::NTuple{N,Float32}) where N
- @inbounds for row in 1:N
-  matrix[row, column] = features[row]
- end
- return nothing
-end
-
-function _activate_columns!(output::AbstractMatrix{Float32}, layer::Dense, columns::Int)
- activation = Flux.NNlib.fast_act(layer.σ, output)
- @inbounds for column in 1:columns, row in axes(output, 1)
-  output[row, column] = activation(output[row, column] + layer.bias[row])
- end
- return nothing
-end
-
 """Evaluate the unchanged Flux weights without allocating a Dense result for each record."""
-function _inference_forward!(
+function _inference_scores!(
  workspace::InferenceWorkspace,
  policy::AiPolicy,
  observation::StateObservation,
@@ -420,24 +446,18 @@ function _inference_forward!(
 
  fill!(workspace.entity_context, 0.0f0)
  if entity_count > 0
-  for (column, entity) in enumerate(observation.entities)
-   _feature_column!(workspace.entity_input, column, _entity_features(entity))
-  end
-  @inbounds for (column, entity) in enumerate(observation.entities)
-   goal_index = Int(entity.words[17])
-   for row in 1:13
-    workspace.entity_input[51+row, column] =
-     goal_index == 0 ? 0.0f0 : workspace.entity_input[row, goal_index]
-   end
-  end
+  _entity_columns!(workspace.entity_input, 1, observation.entities)
   @views mul!(
    workspace.entity_embedding[:, 1:entity_count],
    policy.entity_encoder.weight,
    workspace.entity_input[:, 1:entity_count],
   )
-  _activate_columns!(workspace.entity_embedding, policy.entity_encoder, entity_count)
+  entity_layer = policy.entity_encoder
+  entity_activation = Flux.NNlib.fast_act(entity_layer.σ, workspace.entity_embedding)
   @inbounds for column in 1:entity_count, row in 1:EMBED_DIM
-   workspace.entity_context[row] += workspace.entity_embedding[row, column]
+   embedding = entity_activation(workspace.entity_embedding[row, column] + entity_layer.bias[row])
+   workspace.entity_embedding[row, column] = embedding
+   workspace.entity_context[row] += embedding
   end
   @inbounds for row in 1:EMBED_DIM
    workspace.entity_context[row] /= Float32(entity_count)
@@ -447,21 +467,21 @@ function _inference_forward!(
   workspace.global_context[row] = workspace.header_embedding[row] + workspace.entity_context[row]
  end
 
- for (column, candidate) in enumerate(observation.candidates)
-  _feature_column!(workspace.candidate_input, column, _candidate_features(candidate))
+ @inbounds for (column, candidate) in enumerate(observation.candidates)
+  _candidate_features!(@view(workspace.candidate_input[:, column]), candidate)
  end
+ candidate_layer = policy.candidate_encoder
  @views mul!(
-  workspace.candidate_embedding[:, 1:candidate_count],
-  policy.candidate_encoder.weight,
+  workspace.score_input[1:EMBED_DIM, 1:candidate_count],
+  candidate_layer.weight,
   workspace.candidate_input[:, 1:candidate_count],
  )
- _activate_columns!(workspace.candidate_embedding, policy.candidate_encoder, candidate_count)
-
+ activation = Flux.NNlib.fast_act(candidate_layer.σ, workspace.score_input)
  @inbounds for (column, candidate) in enumerate(observation.candidates)
   actor = candidate_actor(candidate)
   target = candidate_target(candidate)
   for row in 1:EMBED_DIM
-   workspace.score_input[row, column] = workspace.candidate_embedding[row, column]
+   workspace.score_input[row, column] = activation(workspace.score_input[row, column] + candidate_layer.bias[row])
    workspace.score_input[EMBED_DIM+row, column] =
     actor == 0 ? 0.0f0 : workspace.entity_embedding[row, actor]
    workspace.score_input[2*EMBED_DIM+row, column] =
@@ -492,7 +512,11 @@ function _inference_forward!(
   end
   workspace.scores[column] = score + score_output.bias[1] + candidate_bootstrap_score(candidate)
  end
+ return @view workspace.scores[1:candidate_count]
+end
 
+function _inference_forward!(workspace::InferenceWorkspace, policy::AiPolicy, observation::StateObservation)
+ scores = _inference_scores!(workspace, policy, observation)
  @inbounds for row in 1:EMBED_DIM
   workspace.value_input[row] = workspace.global_context[row]
   workspace.value_input[EMBED_DIM+row] = workspace.entity_context[row]
@@ -508,16 +532,18 @@ function _inference_forward!(
   value += value_output.weight[1, row] * workspace.value_hidden[row]
  end
  value += value_output.bias[1]
- return @view(workspace.scores[1:candidate_count]), value
+ return scores, value
 end
 
+function _entity_inputs(observation::StateObservation)
+ inputs = Matrix{Float32}(undef, ENTITY_FEATURE_COUNT, length(observation.entities))
+ _entity_columns!(inputs, 1, observation.entities)
+ return inputs
+end
+ChainRulesCore.@non_differentiable _entity_inputs(::StateObservation)
+
 function _entity_embeddings(policy::AiPolicy, observation::StateObservation)
- own_features = map(_entity_features, observation.entities)
- return map(eachindex(observation.entities)) do index
-  goal_index = Int(observation.entities[index].words[17])
-  goal_features = goal_index == 0 ? ntuple(_ -> 0.0f0, 13) : own_features[goal_index][1:13]
-  policy.entity_encoder(collect((own_features[index]..., goal_features...)))
- end
+ return map(policy.entity_encoder, eachcol(_entity_inputs(observation)))
 end
 
 function _encoded_context(policy::AiPolicy, observation::StateObservation)
@@ -580,8 +606,10 @@ function candidate_scores(policy::AiPolicy, state::AbstractVector{<:Integer})
 end
 
 function value_estimate(policy::AiPolicy, observation::StateObservation)
- global_context, entity_embeddings = _global_context(policy, observation)
- return only(policy.value_head(vcat(global_context, _entity_context(entity_embeddings))))
+ header, embeddings = _encoded_context(policy, observation)
+ context = _entity_context(embeddings)
+ global_context = isempty(embeddings) ? header : header .+ context
+ return only(policy.value_head(vcat(global_context, context)))
 end
 
 function value_estimate(policy::AiPolicy, state::AbstractVector{<:Integer})
@@ -630,6 +658,24 @@ function _training_exploration_weight_sum(candidates::AbstractVector{CandidateOb
  return total
 end
 
+function _temperature_normalization(scores, temperature::Float32)
+ isfinite(temperature) && temperature > 0.0f0 ||
+  throw(ArgumentError("training temperature must be finite and positive"))
+ maximum_score = maximum(scores) / temperature
+ normalization = 0.0f0
+ for score in scores
+  normalization += exp(Float32(score) / temperature - maximum_score)
+ end
+ return maximum_score, log(normalization)
+end
+
+@inline function _catalog_mixture(log_probability, candidates, index, skip_wait, weight_sum)
+ return _training_mixture_log_probability(
+  Float32(log_probability), index, skip_wait,
+  TRAIN_EXPLORATION_FRACTION * _training_exploration_weight(candidates[index]) / weight_sum,
+ )
+end
+
 """Log probabilities of the selected training policy in original catalog order."""
 function training_action_log_probabilities(
  scores::AbstractVector{<:Real}, candidates::AbstractVector{CandidateObservation};
@@ -639,26 +685,33 @@ function training_action_log_probabilities(
  count > 0 || throw(ArgumentError("cannot sample an empty candidate sequence"))
  length(scores) == count || throw(ArgumentError("scores and candidates must have equal lengths"))
  if !isnothing(temperature)
-  isfinite(temperature) && temperature > 0.0f0 ||
-   throw(ArgumentError("training temperature must be finite and positive"))
-  maximum_score = maximum(scores) / temperature
-  normalization = 0.0f0
-  for score in scores
-   normalization += exp(Float32(score) / temperature - maximum_score)
-  end
-  log_normalization = log(normalization)
+  maximum_score, log_normalization = _temperature_normalization(scores, temperature)
   return [Float32(score) / temperature - maximum_score - log_normalization for score in scores]
  end
  skip_wait = count > 1 && candidate_kind(first(candidates)) == 0
  weight_sum = _training_exploration_weight_sum(candidates, skip_wait)
  return map(
-  (index, log_probability) ->
-   _training_mixture_log_probability(
-    Float32(log_probability), index, skip_wait,
-    TRAIN_EXPLORATION_FRACTION * _training_exploration_weight(candidates[index]) / weight_sum,
-   ),
+  (index, lp) -> _catalog_mixture(lp, candidates, index, skip_wait, weight_sum),
   eachindex(candidates), Flux.logsoftmax(scores),
  )
+end
+
+# Live sessions can overwrite scratch storage; the differentiable API above
+# must keep both its input and its return value independent.
+function _session_log_probabilities!(workspace, scores, candidates, temperature)
+ output = resize!(workspace.log_probabilities, length(scores))
+ if isnothing(temperature)
+  skip_wait = length(candidates) > 1 && candidate_kind(first(candidates)) == 0
+  weight_sum = _training_exploration_weight_sum(candidates, skip_wait)
+  Flux.NNlib.logsoftmax!(output, scores)
+  for i in eachindex(output)
+   output[i] = _catalog_mixture(output[i], candidates, i, skip_wait, weight_sum)
+  end
+ else
+  peak, log_normalization = _temperature_normalization(scores, temperature)
+  @. output = scores / temperature - peak - log_normalization
+ end
+ return output
 end
 
 
@@ -690,14 +743,10 @@ function select_action(
  rng::AbstractRNG=Random.default_rng(),
  temperature::Union{Nothing,Float32}=nothing,
 )::Int
- scores = if training
-  candidate_scores(policy, observation)
- else
-  first(_inference_forward!(InferenceWorkspace(), policy, observation))
+ if training
+  return sample_candidate(candidate_scores(policy, observation), observation.candidates, rng; temperature)
  end
- return training ?
-        (isnothing(temperature) ? sample_candidate(scores, observation.candidates, rng) :
-         sample_candidate(scores, observation.candidates, rng; temperature)) : argmax(scores) - 1
+ return argmax(_inference_scores!(InferenceWorkspace(), policy, observation)) - 1
 end
 
 function select_action(policy::AiPolicy, state::AbstractVector{<:Integer}; kwargs...)::Int
@@ -801,7 +850,10 @@ end
 
 function load_policy_checkpoint!(path::AbstractString, policy::AiPolicy, fresh_optimizer_state)
  isfile(path) || return (update_count=0, optimizer_state=fresh_optimizer_state)
- payload = open(deserialize, path)
+ return _restore_policy_checkpoint!(open(deserialize, path), policy, fresh_optimizer_state)
+end
+
+function _restore_policy_checkpoint!(payload, policy::AiPolicy, fresh_optimizer_state)
  _validate_checkpoint_payload(payload, fresh_optimizer_state)
  try
   Flux.loadmodel!(policy, payload.model_state)
@@ -867,8 +919,8 @@ struct PpoWorkerFailure
  backtrace
 end
 
-mutable struct OnlineTrainer{O,R<:AbstractRNG,D}
- policy::AiPolicy
+mutable struct OnlineTrainer{O,R<:AbstractRNG,D,P<:AiPolicy}
+ policy::P
  optimizer_state::O
  lock::ReentrantLock
  checkpoint_lock::ReentrantLock
@@ -1207,40 +1259,51 @@ function save_checkpoint!(trainer::OnlineTrainer)::Nothing
  return nothing
 end
 
-function _fragment_gae(trainer::OnlineTrainer, fragment::TrajectoryFragment)
- count = length(fragment.steps)
- advantages = Vector{Float32}(undef, count)
- targets = Vector{Float32}(undef, count)
+function _fragment_gae!(targets, advantages, trainer::OnlineTrainer, fragment::TrajectoryFragment)
  advantage = 0.0f0
- for index in count:-1:1
+ next_value = fragment.bootstrap_value
+ discount = trainer.gamma * trainer.gae_lambda
+ for index in reverse(eachindex(fragment.steps))
   step = fragment.steps[index]
-  next_value = index == count ? fragment.bootstrap_value : fragment.steps[index+1].old_value
   continuation = step.terminal ? 0.0f0 : 1.0f0
   delta = step.reward + trainer.gamma * continuation * next_value - step.old_value
-  advantage = delta + trainer.gamma * trainer.gae_lambda * continuation * advantage
+  advantage = delta + discount * continuation * advantage
   advantages[index] = advantage
   targets[index] = step.old_value + advantage
+  next_value = step.old_value
  end
  return targets, advantages
 end
 
+function _fragment_gae(trainer::OnlineTrainer, fragment::TrajectoryFragment)
+ targets = Vector{Float32}(undef, length(fragment.steps))
+ return _fragment_gae!(targets, similar(targets), trainer, fragment)
+end
+
 """Compute GAE targets for complete terminal or bootstrapped trajectory fragments."""
 function trajectory_targets_and_advantages(trainer::OnlineTrainer, fragments::Vector{TrajectoryFragment})
- steps = TrajectoryStep[]
- targets = Float32[]
- advantages = Float32[]
+ count = _pending_step_count(fragments)
+ steps = Vector{TrajectoryStep}(undef, count)
+ targets = Vector{Float32}(undef, count)
+ advantages = similar(targets)
+ count == 0 && return steps, targets, advantages
+ offset = 0
  for fragment in fragments
-  isempty(fragment.steps) && continue
-  fragment_targets, fragment_advantages = _fragment_gae(trainer, fragment)
-  append!(steps, fragment.steps)
-  append!(targets, fragment_targets)
-  append!(advantages, fragment_advantages)
+  rows = offset+1:offset+length(fragment.steps)
+  copyto!(steps, offset+1, fragment.steps, 1, length(rows))
+  @views _fragment_gae!(targets[rows], advantages[rows], trainer, fragment)
+  offset += length(rows)
  end
- isempty(steps) && return steps, targets, advantages
- scale = std(advantages; corrected=false)
- normalized = scale > eps(Float32) ? (advantages .- mean(advantages)) ./ scale : advantages .- mean(advantages)
- normalized_advantages = Float32.(normalized)
- if verbose_logging_enabled()
+ center = mean(advantages)
+ scale = std(advantages; corrected=false, mean=center)
+ verbose = verbose_logging_enabled()
+ normalized_advantages = verbose ? similar(advantages) : advantages
+ if scale > eps(Float32)
+  @. normalized_advantages = (advantages - center) / scale
+ else
+  @. normalized_advantages = advantages - center
+ end
+ if verbose
   flat_index = 0
   for (fragment_index, fragment) in enumerate(fragments)
    for (step_index, step) in enumerate(fragment.steps)
@@ -1274,7 +1337,7 @@ include("training.jl")
 include("offline.jl")
 
 function _pending_step_count(fragments::Vector{TrajectoryFragment})::Int
- return sum(length(fragment.steps) for fragment in fragments)
+ return sum(length(fragment.steps) for fragment in fragments; init=0)
 end
 
 _pending_step_count(trainer::OnlineTrainer)::Int = _pending_step_count(trainer.pending_fragments)
@@ -1287,11 +1350,13 @@ function _train_ppo_snapshot!(
 )::Tuple{Float32,Int}
  steps, targets, advantages = trajectory_targets_and_advantages(trainer, fragments)
  isempty(steps) && throw(ArgumentError("PPO update has no trajectory steps"))
+ packed = _pack_ppo_batch(steps, targets, advantages)
+ batch = trainer.training_backend == :cpu ? packed : _ppo_batch_on_device(packed, trainer.training_device)
+ return _train_ppo_epochs!(trainer, policy, optimizer_state, batch), length(steps)
+end
+
+function _train_ppo_epochs!(trainer::OnlineTrainer, policy::AiPolicy, optimizer_state, batch::AbstractPpoBatch)
  loss = 0.0f0
- batch = _pack_ppo_batch(steps, targets, advantages)
- if trainer.training_backend != :cpu
-  batch = _ppo_batch_on_device(batch, trainer.training_device)
- end
  for _ in 1:trainer.ppo_epochs
   result = Flux.withgradient(policy) do trained_policy
    _ppo_loss(
@@ -1303,7 +1368,7 @@ function _train_ppo_snapshot!(
   isfinite(loss) || throw(ArgumentError("PPO update produced a non-finite loss"))
   Flux.update!(optimizer_state, policy, result.grad[1])
  end
- return loss, length(steps)
+ return loss
 end
 
 function _record_worker_failure!(trainer::OnlineTrainer, error, backtrace)::Nothing
@@ -1525,8 +1590,11 @@ function process_step!(
 
   previous = session.previous
   training = _training_session(trainer, session)
-  active_policy = session.trainable ? trainer.policy : (session.frozen_policy::AiPolicy)
-  scores, value = _inference_forward!(session.workspace, active_policy, observation)
+  scores, value = if session.trainable
+   _inference_forward!(session.workspace, trainer.policy, observation)
+  else
+   _inference_forward!(session.workspace, session.frozen_policy::AiPolicy, observation)
+  end
   if !isnothing(previous)
    if training && previous.collectable &&
       previous.policy_generation == trainer.policy_generation &&
@@ -1552,9 +1620,7 @@ function process_step!(
 
   if is_training(trainer) || trainer.eval_training_mixture
    temperature = training ? trainer.training_temperature : nothing
-   log_probabilities = isnothing(temperature) ?
-                       training_action_log_probabilities(scores, observation.candidates) :
-                       training_action_log_probabilities(scores, observation.candidates; temperature)
+   log_probabilities = _session_log_probabilities!(session.workspace, scores, observation.candidates, temperature)
    action = _sample_from_log_probabilities(log_probabilities, trainer.rng)
    log_probability = log_probabilities[action+1]
   else

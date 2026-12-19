@@ -187,17 +187,23 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
                         executed_batches=nothing, handoff_index=nothing)
     # An observation cycle can contain both model and teacher events. Keep
     # the full history for causal exclusions (e.g. a live model Hail missile).
-    positions = IdDict{Any,Int}(event => i for (i, event) in enumerate(events))
+    history = EvidenceIndex(events)
+    positions = history.positions
     teacher_side(event) = isnothing(handoff_index) || positions[event] > handoff_index + 1
-    demonstrations = [event for event in events if field(event, "type") == "war1gus-ai.demonstration" &&
-                      teacher_side(event)]
+    demonstrations = [event for event in get(history.by_type, "war1gus-ai.demonstration", ()) if teacher_side(event)]
     foreach(validate_demonstration, demonstrations)
     accepted = Dict{String,Tuple{Int,Int,Bool}}()
-    if !isempty(demonstrations) && !any(execution_dropped, events)
-        races = promotion_races(events, race)
+    if !isempty(demonstrations) && !any(execution_dropped, get(history.by_type, "execution_dropped", ()))
+        catalogs = [(stream=EvidenceStream(history, candidate, "collect", prepared, executed_batches),
+                     specs=capabilities(candidate)) for candidate in promotion_races(events, race)]
         production_keys = Set{String}()
+        labels_by_id = Dict{String,Vector{eltype(events)}}()
         if !isnothing(handoff_index)
-            for candidate in races, spec in capabilities(candidate)
+            for label in demonstrations
+                id = field(label, "demonstration_id")
+                id isa AbstractString && push!(get!(Vector{eltype(events)}, labels_by_id, id), label)
+            end
+            for catalog in catalogs, spec in catalog.specs
                 if spec["kind"] in ("unit", "road", "research") ||
                    (spec["kind"] == "autocast" && field(spec, "effect_kind") == "unit")
                     push!(production_keys, spec["key"])
@@ -208,6 +214,7 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
         # fall strictly between the original and its teacher receipt.
         attempts = Dict{String,Int}()
         published = Dict{Tuple,Vector{Int}}()
+        effects = Dict{String,Vector{Int}}()
         for (i, event) in enumerate(events)
             teacher_side(event) || continue
             kind = field(event, "type")
@@ -218,14 +225,14 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
             elseif kind == "war1gus-ai.publish" && field(event, "published") === true
                 key = (field(event, "cycle"), field(event, "actor"), field(event, "verb"))
                 push!(get!(Vector{Int}, published, key), i)
+            elseif kind == "command_effect"
+                id = field(event, "attempt_id")
+                id isa AbstractString && push!(get!(Vector{Int}, effects, id), i)
             end
         end
-        proved(history, candidate, publication) = report(history, candidate, "collect", nothing;
-            publication_event=publication, proof_verb=publication["verb"], prepared, executed_batches)["proved"]
         proven = Dict{String,Tuple{Int,Set{String},Int}}()
-        for decision in events
-            field(decision, "type") == "teacher_publication" && teacher_side(decision) &&
-                field(decision, "accepted") === true || continue
+        for decision in get(history.by_type, "teacher_publication", ())
+            teacher_side(decision) && field(decision, "accepted") === true || continue
             id, demo = field(decision, "attempt_id"), field(decision, "demonstration_id")
             id isa AbstractString && demo isa AbstractString && !isempty(demo) || continue
             (haskey(proven, id) || haskey(accepted, demo)) && continue
@@ -246,20 +253,21 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
             publication_index = matches[first_match]
             publication = events[publication_index]
             if !isnothing(handoff_index)
-                labels = (label for label in demonstrations if field(label, "demonstration_id") == demo)
+                labels = get(labels_by_id, demo, ())
                 complete_hybrid_teacher_chain(labels, decision, attempt, publication, positions) || continue
             end
             proof = Set{String}()
-            for candidate in races
-                union!(proof, proved(events, candidate, publication))
+            for catalog in catalogs
+                union!(proof, capability_proof(catalog.stream, catalog.specs, publication["verb"], nothing, publication))
             end
             # In hybrid runs a native birth can belong to a pre-existing job.
             # Require the later effect of this exact teacher trial as well.
             if !isempty(production_keys)
                 filter!(proof) do capability
-                    capability ∉ production_keys || any(@view(events[receipt + 1:end])) do event
-                        field(event, "type") == "command_effect" && field(event, "key") == capability &&
-                            field(event, "attempt_id") == id && field(event, "publication_cycle") == publication["cycle"] &&
+                    capability ∉ production_keys || any(get(effects, id, ())) do i
+                        i > receipt || return false
+                        event = events[i]
+                        field(event, "key") == capability && field(event, "publication_cycle") == publication["cycle"] &&
                             field(event, "actor") == publication["actor"] && field(event, "cycle") isa Int &&
                             event["cycle"] > publication["cycle"]
                     end
@@ -269,10 +277,14 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
             proven[id] = (publication_index, proof, receipt)
             accepted[demo] = (attempt["cycle"], publication["cycle"], field(decision, "focused") === true)
         end
-        for waiting in events
+        # A Wait needs proof against its prefix, never against future events.
+        # Grow a second index in receipt order instead of rebuilding every prefix.
+        prefix = EvidenceIndex{eltype(events)}()
+        prefix_end = 0
+        for waiting in get(history.by_type, "teacher_wait", ())
             # A focused spell oracle withholds other legal commands; its
             # silence cannot establish that Wait is the best action.
-            if field(waiting, "type") != "teacher_wait" || !teacher_side(waiting) ||
+            if !teacher_side(waiting) ||
                field(waiting, "focused") === true || field(waiting, "accepted") !== true
                 continue
             end
@@ -291,15 +303,20 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
             end
             # Only a later changed snapshot promotes a pending job's Wait;
             # native proof must not already have completed at this point.
-            subsequent = any(@view(events[index + 1:end])) do event
-                field(event, "type") == "command_effect" && field(event, "attempt_id") == waiting["attempt_id"] &&
-                    field(event, "publication_cycle") == publication["cycle"] && field(event, "key") in proof &&
+            subsequent = any(get(effects, waiting["attempt_id"], ())) do i
+                i > index || return false
+                event = events[i]
+                field(event, "publication_cycle") == publication["cycle"] && field(event, "key") in proof &&
                     field(event, "actor") == publication["actor"] && field(event, "cycle", -1) > waiting["cycle"]
             end
-            if subsequent && !any(candidate -> !isdisjoint(proof,
-                    proved(@view(events[1:index]), candidate, publication)), races)
-                accepted[demo] = (waiting["cycle"], waiting["cycle"], false)
+            subsequent || continue
+            index_evidence!(prefix, events, prefix_end+1:index)
+            prefix_end = index
+            completed = any(catalogs) do catalog
+                stream = EvidenceStream(prefix, catalog.stream.race, "collect", prepared, executed_batches)
+                !isdisjoint(proof, capability_proof(stream, catalog.specs, publication["verb"], nothing, publication))
             end
+            completed || (accepted[demo] = (waiting["cycle"], waiting["cycle"], false))
         end
     end
     return open(destination, "w") do out

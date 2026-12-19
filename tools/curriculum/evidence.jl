@@ -27,10 +27,32 @@ end
 
 # Equal records can represent distinct decisions, even on the same cycle. Keep
 # references to the original events, and compare stream positions by identity.
-struct EvidenceStream{E}
+struct EvidenceIndex{E}
     by_type::Dict{String,Vector{E}}
     positions::IdDict{Any,Int}
     publications::Vector{E}
+end
+
+EvidenceIndex{E}() where E = EvidenceIndex(Dict{String,Vector{E}}(), IdDict{Any,Int}(), E[])
+
+function index_evidence!(index::EvidenceIndex{E}, events, rows) where E
+    for i in rows
+        event = events[i]
+        index.positions[event] = i
+        kind = field(event, "type")
+        kind isa AbstractString || continue
+        push!(get!(Vector{E}, index.by_type, kind), event)
+        if kind == "war1gus-ai.publish" && field(event, "published") === true
+            push!(index.publications, event)
+        end
+    end
+    return index
+end
+
+EvidenceIndex(events) = index_evidence!(EvidenceIndex{eltype(events)}(), events, eachindex(events))
+
+struct EvidenceStream{E}
+    index::EvidenceIndex{E}
     race::String
     mode::String
     prepared::Union{Nothing,AbstractDict}
@@ -38,31 +60,17 @@ struct EvidenceStream{E}
     executed_batches::Union{Nothing,AbstractVector}
 end
 
-function EvidenceStream(events, race, mode, prepared, executed_batches)
-    E = eltype(events)
-    by_type = Dict{String,Vector{E}}()
-    positions = IdDict{Any,Int}()
-    publications = E[]
-    for (i, event) in enumerate(events)
-        kind = field(event, "type")
-        kind isa AbstractString || continue
-        push!(get!(Vector{E}, by_type, kind), event)
-        positions[event] = i
-        if kind == "war1gus-ai.publish" && field(event, "published") === true
-            push!(publications, event)
-        end
-    end
-    restored = get(by_type, "curriculum_restore_ready", ())
+function EvidenceStream(index::EvidenceIndex, race, mode, prepared, executed_batches)
+    restored = get(index.by_type, "curriculum_restore_ready", ())
     prepared_valid = prepared !== nothing && length(restored) == 1 &&
         field(only(restored), "teacher_hooks") === false &&
         all(k -> field(only(restored), k) == field(prepared, k),
             ("player", "builder", "foundation", "trainer", "researcher", "building_ident",
              "trainee", "upgrade", "x", "y", "cycle", "gold", "wood", "slots", "builder_contained"))
-    return EvidenceStream(by_type, positions, publications, race, mode, prepared, prepared_valid,
-                          executed_batches)
+    return EvidenceStream(index, race, mode, prepared, prepared_valid, executed_batches)
 end
 
-Base.getindex(stream::EvidenceStream{E}, kind::String) where E = get!(Vector{E}, stream.by_type, kind)
+Base.getindex(stream::EvidenceStream{E}, kind::String) where E = get!(Vector{E}, stream.index.by_type, kind)
 actor_changes(stream) = Iterators.flatten((stream["actor_effect"], stream["order_effect"]))
 
 function within_cycles(start, event, duration=3000)
@@ -94,7 +102,7 @@ function executed_cancellation(stream, publication, receipt)
 
     # A queued duplicate can be published but fail validation at execution.
     # Require one exact decision identity and no later batch for this actor.
-    decision = unique_evidence(stream.publications) do other
+    decision = unique_evidence(stream.index.publications) do other
         all(k -> field(other, k) == execution[k], identity_fields) &&
             prepared["cycle"] < field(other, "cycle", -1) <= execution["cycle"]
     end
@@ -127,7 +135,7 @@ function cancelled_job(stream, publication)
             field(receipt, "ident") == prepared[argument] &&
             field(receipt, "progress") isa Int && receipt["progress"] > 0 &&
             positive_refund(receipt) && within_cycles(publication["cycle"], receipt, 128) &&
-            stream.positions[receipt] > stream.positions[publication] &&
+            stream.index.positions[receipt] > stream.index.positions[publication] &&
             executed_cancellation(stream, publication, receipt)
     end
 end
@@ -135,7 +143,7 @@ end
 function cancelled_build(stream, publication)
     field(publication, "actor_current_action") == 13 || return false
     actor, prepared = field(publication, "actor"), stream.prepared
-    pos = stream.positions
+    pos = stream.index.positions
     for receipt in stream["construction-cancelled"]
         field(receipt, "actor") == actor && field(receipt, "unit") == actor &&
             field(receipt, "owner") == field(publication, "player") &&
@@ -168,23 +176,23 @@ spent(stream, start, finish) = any(start <= e["cycle"] <= finish for e in stream
 
 function producer_lost(stream, actor, start, finish)
     return any(stream["unit_effect"]) do change
-        field(change, "target") == actor && start < stream.positions[change] <= finish &&
+        field(change, "target") == actor && start < stream.index.positions[change] <= finish &&
             ((field(change, "field") == "Ident" && field(change, "before") != field(change, "after")) ||
              (field(change, "field") == "HitPoints" && field(change, "after", 1) <= 0))
     end
 end
 
 function superseded(stream, publication, effect; same_player=false)
-    pos = stream.positions
+    pos = stream.index.positions
     return any(field(other, "actor") == field(publication, "actor") &&
                (!same_player || field(other, "player") == field(publication, "player")) &&
-               pos[publication] < pos[other] <= pos[effect] for other in stream.publications)
+               pos[publication] < pos[other] <= pos[effect] for other in stream.index.publications)
 end
 
 function active_job(stream, publication, action, completed)
     # A queued order on an already busy producer cannot identify a new job.
     actor, cycle = field(publication, "actor"), publication["cycle"]
-    pos = stream.positions
+    pos = stream.index.positions
     start, finish = pos[publication], pos[completed]
     (finish <= start || field(publication, "actor_current_action") == action) && return false
     entry = unique_evidence(stream["order_effect"]) do order
@@ -211,7 +219,7 @@ function prior_research_cancelled(stream, prior, publication)
     # idle producer can tie that receipt to the prior attempt.
     field(prior, "actor_current_action") == 12 && return false
     actor = field(prior, "actor")
-    pos = stream.positions
+    pos = stream.index.positions
     for receipt in stream["research-cancelled"]
         field(receipt, "actor") == actor && field(receipt, "owner") == field(publication, "player") &&
             field(receipt, "ident") == field(publication, "argument_value") &&
@@ -228,8 +236,8 @@ function prior_research_cancelled(stream, prior, publication)
 end
 
 function ambiguous_research_publication(stream, publication, completed)
-    pos = stream.positions
-    for other in stream.publications
+    pos = stream.index.positions
+    for other in stream.index.publications
         other === publication && continue
         field(other, "verb") == "research" &&
             field(other, "argument_value") == field(publication, "argument_value") &&
@@ -242,7 +250,7 @@ end
 
 function completed_research_job(stream, publication, completed)
     actor = field(publication, "actor")
-    pos = stream.positions
+    pos = stream.index.positions
     start, finish = pos[publication], pos[completed]
     field(publication, "actor_current_action") != 12 && field(completed, "before") == "A" &&
         field(completed, "after") == "R" && finish > start || return false
@@ -267,7 +275,7 @@ end
 
 function research_completion_cycle(stream, spec, publication, done)
     cycle = publication["cycle"]
-    pos = stream.positions
+    pos = stream.index.positions
     # A teacher can record the exact completion before the periodic Allow poll.
     for change in stream["command_effect"]
         field(change, "key") == spec["key"] && field(change, "actor") == field(publication, "actor") &&
@@ -370,7 +378,7 @@ function spell_damage_observed(stream, publication, execution)
         any(field(order, "actor") == actor && field(order, "after_action") in (6, 7) &&
             field(order, "cycle", -1) <= hit["cycle"] for order in actor_changes(stream)) && continue
         any(field(other, "actor") == actor && field(other, "verb") in ("attack", "attack-ground") &&
-            field(other, "cycle", -1) <= hit["cycle"] for other in stream.publications) && continue
+            field(other, "cycle", -1) <= hit["cycle"] for other in stream.index.publications) && continue
 
         # Hail missiles persist up to 628 cycles after a cast.
         source = unique_evidence(stream["execution_spell"]) do other
@@ -470,7 +478,7 @@ function follow_observed(stream, publication, order)
     # Formation requires movement from both units after the Follow transition.
     leader, actor = field(publication, "argument_target"), field(publication, "actor")
     leader == actor && return false
-    pos = stream.positions
+    pos = stream.index.positions
     for step in stream["actor_effect"]
         field(step, "actor") == actor && field(step, "after_action") == ORDER_ACTIONS["follow"] &&
             pos[order] < pos[step] && within_cycles(publication["cycle"], step, 512) && actor_moved(step) || continue
@@ -485,7 +493,7 @@ end
 
 function explore_observed(stream, publication, movement)
     # Explore dispatches a point-targeted CommandMove, not native action 18.
-    pos = stream.positions
+    pos = stream.index.positions
     entered_move = any(field(order, "actor") == field(publication, "actor") && field(order, "after_action") == 5 &&
                        pos[publication] < pos[order] <= pos[movement] for order in stream["order_effect"])
     return entered_move || (field(publication, "argument_x") isa Integer && field(publication, "argument_y") isa Integer &&
@@ -497,7 +505,7 @@ function attack_observed(stream, publication, order)
     # does not supersede the active attack.
     for hit in stream["execution_damage"]
         field(hit, "amount", 0) > 0 && field(hit, "actor") == field(publication, "actor") &&
-            within_cycles(publication["cycle"], hit) && stream.positions[hit] > stream.positions[order] || continue
+            within_cycles(publication["cycle"], hit) && stream.index.positions[hit] > stream.index.positions[order] || continue
         superseded(stream, publication, hit; same_player=true) && continue
         if publication["verb"] == "attack"
             field(hit, "target") == field(publication, "argument_target") || continue
@@ -524,7 +532,7 @@ function actor_order_observed(stream, spec, publication)
     cycle = publication["cycle"]
     subject = field(publication, verb == "repair" ? "argument_target" : "actor")
     for effect in actor_changes(stream)
-        within_cycles(cycle, effect) && stream.positions[effect] > stream.positions[publication] &&
+        within_cycles(cycle, effect) && stream.index.positions[effect] > stream.index.positions[publication] &&
             field(effect, "actor") == subject && order_observed(verb, publication, effect) || continue
         if verb == "repair"
             any(field(order, "actor") == field(publication, "actor") && field(order, "after_action") == 19 &&
@@ -573,10 +581,17 @@ end
 function capability_proof(stream, specs, proof_verb, publication_cycle, publication_event)
     proof = String[]
     any(field(e, "count", 0) > 0 for e in stream["execution_dropped"]) && return proof
+    publications = if isnothing(publication_event)
+        stream.index.publications
+    else
+        haskey(stream.index.positions, publication_event) &&
+            field(publication_event, "type") == "war1gus-ai.publish" &&
+            field(publication_event, "published") === true || return proof
+        (publication_event,)
+    end
     for spec in specs
         proof_verb !== nothing && spec["verb"] != proof_verb && continue
-        for publication in stream.publications
-            publication_event !== nothing && publication !== publication_event && continue
+        for publication in publications
             field(publication, "verb") == spec["verb"] && field(publication, "cycle", -1) >= 0 || continue
             publication_cycle !== nothing && publication["cycle"] != publication_cycle && continue
             if publication_linked(stream, spec, publication)
@@ -631,7 +646,7 @@ function report(events, race, mode, output; model_identity=nothing, completed=fa
                 executed_batches=nothing, initial_context=nothing, collection_metadata=nothing,
                 opponent_ai_type="classic")
     specs = capabilities(race)
-    stream = EvidenceStream(events, race, mode, prepared, executed_batches)
+    stream = EvidenceStream(EvidenceIndex(events), race, mode, prepared, executed_batches)
     proof = capability_proof(stream, specs, proof_verb, publication_cycle, publication_event)
     if publication_cycle !== nothing || publication_event !== nothing
         return obj(proved=proof)

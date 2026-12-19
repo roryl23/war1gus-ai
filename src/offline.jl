@@ -142,6 +142,19 @@ function _command_product(verb::AbstractString, argument)
  return _command_identity(product)
 end
 
+function _demonstration_words(raw, line_number::Int)
+ raw isa AbstractVector ||
+  throw(ArgumentError("demonstration line $line_number has no valid packed UInt32 state"))
+ words = Vector{UInt32}(undef, length(raw))
+ for i in eachindex(raw)
+  word = raw[i]
+  word isa Int && 0 <= word <= typemax(UInt32) ||
+   throw(ArgumentError("demonstration line $line_number has no valid packed UInt32 state"))
+  words[i] = UInt32(word)
+ end
+ return words
+end
+
 function _demonstration_record(line::AbstractString, line_number::Int)
  event = try
   parse_json_object(line)
@@ -149,14 +162,11 @@ function _demonstration_record(line::AbstractString, line_number::Int)
   throw(ArgumentError("invalid JSONL event on line $line_number: $(sprint(showerror, error))"))
  end
  get(event, "type", nothing) == "war1gus-ai.demonstration" || return nothing
- raw = get(event, "state", nothing)
- raw isa AbstractVector && all(word -> word isa Integer && !(word isa Bool) &&
-                                        0 <= word <= typemax(UInt32), raw) ||
-  throw(ArgumentError("demonstration line $line_number has no valid packed UInt32 state"))
+ words = _demonstration_words(get(event, "state", nothing), line_number)
  selected = get(event, "selected", nothing)
  selected isa Integer && !(selected isa Bool) ||
   throw(ArgumentError("demonstration line $line_number has no selected integer index"))
- state = parse_state(UInt32[UInt32(word) for word in raw])
+ state = parse_state(words)
  0 <= selected < length(state.candidates) ||
   throw(ArgumentError("demonstration line $line_number selects outside its authoritative catalog"))
  command = get(event, "command", nothing)
@@ -200,12 +210,38 @@ function _demonstration_batch(samples, indices)
  return _pack_ppo_batch(steps, Float32[], Float32[])
 end
 
+function _catalog_loss(scores, offsets, actions)
+ return sum(Flux.NNlib.logsumexp(@view scores[offsets[i]:offsets[i+1]-1]) - scores[actions[i]]
+            for i in eachindex(actions))
+end
+
+# The catalogs partition scores. Reuse NNlib's stable normalizer and its
+# pullback, but scatter into a single gradient, not a full vector per label.
+function ChainRulesCore.rrule(::typeof(_catalog_loss), scores::Vector{Float32}, offsets, actions)
+ segments = map(eachindex(actions)) do i
+  segment = @view scores[offsets[i]:offsets[i+1]-1]
+  normalizer, back = ChainRulesCore.rrule(Flux.NNlib.logsumexp, segment)
+  return normalizer - scores[actions[i]], back
+ end
+ function catalog_pullback(cotangent)
+  delta = ChainRulesCore.unthunk(cotangent)
+  none = ChainRulesCore.NoTangent()
+  delta isa ChainRulesCore.AbstractZero && return (none, delta, none, none)
+  gradient = similar(scores)
+  for i in eachindex(actions)
+   _, back = segments[i]
+   contribution = ChainRulesCore.unthunk(back(delta)[2])
+   copyto!(gradient, offsets[i], contribution, 1, length(contribution))
+   gradient[actions[i]] -= delta
+  end
+  return (none, gradient, none, none)
+ end
+ return sum(first(segment) for segment in segments), catalog_pullback
+end
+
 function _supervised_loss(policy::AiPolicy, batch::PpoBatch)
  scores = _packed_forward(policy, batch; actor_only=true)
- # Each full, variable-sized candidate catalog has its own normalizer. No
- # exploration floor, PPO ratio, bootstrap target, or scripted inference path.
- return sum((Flux.NNlib.logsumexp(@view scores[batch.candidate_offsets[index]:batch.candidate_offsets[index+1]-1]) -
-             scores[batch.actions[index]]) for index in eachindex(batch.actions)) / Float32(length(batch.actions))
+ return _catalog_loss(scores, batch.candidate_offsets, batch.actions) / Float32(length(batch.actions))
 end
 
 function _demonstration_metrics(policy, samples; batch_size::Int=32)
@@ -355,7 +391,7 @@ function fit_demonstrations!(corpus::AbstractString, source::AbstractString, des
  samples = read_demonstrations(corpus)
  length(samples) >= 2 || throw(ArgumentError("offline fit requires at least two demonstrations for heldout evaluation"))
  policy = create_policy(; seed)
- restored = load_policy_checkpoint!(source, policy, Flux.setup(_ppo_optimizer(), policy))
+ restored = _restore_policy_checkpoint!(source_payload, policy, Flux.setup(_ppo_optimizer(), policy))
  rng = MersenneTwister(seed)
  training, validation = _demonstration_partition(samples, rng, heldout_fraction)
  sampler = _demonstration_sampler(training)
@@ -365,7 +401,7 @@ function fit_demonstrations!(corpus::AbstractString, source::AbstractString, des
  for epoch in 1:epochs
   sampled = _sample_demonstrations(sampler, rng, length(training))
   for first_index in 1:batch_size:length(sampled)
-   indices = sampled[first_index:min(first_index + batch_size - 1, length(sampled))]
+   indices = @view sampled[first_index:min(first_index + batch_size - 1, length(sampled))]
    batch = _demonstration_batch(training, indices)
    result = Flux.withgradient(policy) do p
     _supervised_loss(p, batch)

@@ -21,12 +21,20 @@ end
 function json_string!(cursor::JsonCursor)
  cursor.text[cursor.index] == '"' || throw(ArgumentError("expected JSON string"))
  cursor.index = nextind(cursor.text, cursor.index)
- output = IOBuffer()
+ start = cursor.index
+ output = nothing
  while cursor.index <= lastindex(cursor.text)
-  character = cursor.text[cursor.index]
-  cursor.index = nextind(cursor.text, cursor.index)
-  character == '"' && return String(take!(output))
-  if character == '\\'
+  position = cursor.index
+  character = cursor.text[position]
+  cursor.index = nextind(cursor.text, position)
+  if character == '"'
+   chunk = SubString(cursor.text, start, prevind(cursor.text, position))
+   isnothing(output) && return String(chunk)
+   write(output, chunk)
+   return String(take!(output))
+  elseif character == '\\'
+   isnothing(output) && (output = IOBuffer())
+   write(output, SubString(cursor.text, start, prevind(cursor.text, position)))
    cursor.index > lastindex(cursor.text) && throw(ArgumentError("unterminated escape"))
    escape = cursor.text[cursor.index]
    cursor.index = nextind(cursor.text, cursor.index)
@@ -58,10 +66,9 @@ function json_string!(cursor::JsonCursor)
    else
     throw(ArgumentError("invalid JSON escape"))
    end
+   start = cursor.index
   elseif UInt32(character) < 0x20
    throw(ArgumentError("control character in JSON string"))
-  else
-   write(output, character)
   end
  end
  throw(ArgumentError("unterminated JSON string"))
@@ -73,6 +80,30 @@ function json_literal!(cursor::JsonCursor, literal::String, value)
  end
  return value
 end
+# Packed states contain thousands of unsigned decimal tokens. Consume only
+# complete integers here; the general parser still handles overflow, leading
+# zeros, fractions, exponents and malformed tokens.
+@inline function json_unsigned!(cursor::JsonCursor)
+ text = cursor.text
+ start = cursor.index
+ index = start
+ value = 0
+ @inbounds while index <= ncodeunits(text)
+  byte = codeunit(text, index)
+  digit = byte - UInt8('0')
+  if digit > 9
+   byte in (0x20, 0x09, 0x0d, 0x0a, 0x2c, 0x5d, 0x7d) || return nothing
+   break
+  end
+  value <= (typemax(Int) - 9) ÷ 10 || return nothing
+  value = 10 * value + Int(digit)
+  index += 1
+ end
+ index > start + 1 && codeunit(text, start) == UInt8('0') && return nothing
+ cursor.index = index
+ return value
+end
+
 function json_value!(cursor::JsonCursor)
  json_skip!(cursor)
  cursor.index > lastindex(cursor.text) && throw(ArgumentError("missing JSON value"))
@@ -83,6 +114,10 @@ function json_value!(cursor::JsonCursor)
  character == 't' && return json_literal!(cursor, "true", true)
  character == 'f' && return json_literal!(cursor, "false", false)
  character == 'n' && return json_literal!(cursor, "null", nothing)
+ if '0' <= character <= '9'
+  value = json_unsigned!(cursor)
+  isnothing(value) || return value
+ end
  start = cursor.index
  while cursor.index <= lastindex(cursor.text) && !(cursor.text[cursor.index] in (' ', '\t', '\r', '\n', ',', ']', '}'))
   cursor.index = nextind(cursor.text, cursor.index)
@@ -132,4 +167,22 @@ function parse_json_object(line::AbstractString)
  json_skip!(cursor)
  cursor.index > lastindex(cursor.text) || throw(ArgumentError("trailing JSON data"))
  return object
+end
+
+# `print(io, integer)` materializes a decimal String for every state word.
+function write_json_digits(io::IO, value::UInt)::Nothing
+ quotient, digit = divrem(value, UInt(10))
+ iszero(quotient) || write_json_digits(io, quotient)
+ write(io, UInt8('0') + UInt8(digit))
+ return nothing
+end
+
+write_json_integer(io::IO, value::Integer) = print(io, value)
+function write_json_integer(io::IO, value::Union{Int,UInt32})
+ if value < 0
+  write(io, UInt8('-'))
+  write_json_digits(io, unsigned(-value))
+ else
+  write_json_digits(io, UInt(value))
+ end
 end

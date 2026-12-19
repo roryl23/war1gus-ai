@@ -410,7 +410,9 @@ function aggregate_evaluation(records::AbstractVector)
   gold += number_field(record, "gold")
   wood += number_field(record, "wood")
   map = string(get(record, "map", "unknown"))
-  entry = get!(per_map, map, Dict{String,Any}("matches" => 0, "wins" => 0, "losses" => 0, "draws" => 0, "timeouts" => 0))
+  entry = get!(per_map, map) do
+   Dict{String,Any}("matches" => 0, "wins" => 0, "losses" => 0, "draws" => 0, "timeouts" => 0)
+  end
   entry["matches"] += 1
   entry[outcome == "win" ? "wins" : outcome == "loss" ? "losses" : outcome == "timeout" ? "timeouts" : "draws"] += 1
  end

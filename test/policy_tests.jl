@@ -133,6 +133,48 @@ end
  end
 end
 
+@testset "portable PPO kernels match CPU loss and gradients on ragged catalogs" begin
+ # Force the device layout and actual kernels even on machines without a GPU.
+ policy = War1gusAI.create_policy(seed=41)
+ wait = War1gusAI.parse_state(v5_state(entities=Vector{UInt32}[]))
+ full = War1gusAI.parse_state(v5_state(
+  entities=[v5_entity(slot=i) for i in 1:5],
+  candidates=[i == 1 ? v5_candidate() : v5_candidate(
+   kind=6, actor=1, target=isodd(i) ? 1 : 3, x=i%128, group_size=i%3,
+  ) for i in 1:War1gusAI.MAX_CANDIDATES],
+ ))
+ ragged = [wait; representative_ppo_observations(); full; wait]
+ for temperature in (nothing, 20.0f0), observations in (ragged, [wait, ragged[4]])
+  steps = War1gusAI.TrajectoryStep[]
+  for (i, observation) in enumerate(observations)
+   scores, value = War1gusAI._policy_forward(policy, observation)
+   action = i == 2 ? 0 : length(scores) - 1
+   logp = War1gusAI.training_action_log_probabilities(scores, observation.candidates; temperature)
+   push!(steps, War1gusAI.TrajectoryStep(
+    observation, action, 0.0f0, logp[action+1], value, false, UInt32(i),
+   ))
+  end
+  packed = War1gusAI._pack_ppo_batch(
+   steps, Float32[s.old_value+0.3f0 for s in steps], fill(0.7f0, length(steps)),
+  )
+  function objective(p, batch)
+   War1gusAI._ppo_loss(p, batch, 0.2f0, 0.5f0, 0.01f0, temperature)
+  end
+  device_batch = War1gusAI._ppo_batch_on_device(packed, Flux.cpu_device())
+  expected = Flux.withgradient(p -> objective(p, packed), policy)
+  actual = Flux.withgradient(p -> objective(p, device_batch), policy)
+  @test actual.val ≈ expected.val atol = 2f-5 rtol = 2f-5
+  if isempty(packed.entities)
+   @test isnothing(actual.grad[1].entity_encoder)
+   @test actual.grad[1].candidate_encoder.weight ≈ expected.grad[1].candidate_encoder.weight atol = 3f-5
+  else
+   for (a, b) in zip(policy_gradient_arrays(actual.grad[1]), policy_gradient_arrays(expected.grad[1]))
+    @test a ≈ b atol = 3f-5 rtol = 3f-4
+   end
+  end
+ end
+end
+
 function representative_ppo_fragments(policy)
  observations = representative_ppo_observations()
  actions = (3, 2, 2, 1)
@@ -1536,6 +1578,15 @@ end
   War1gusAI._supervised_loss(trained, batch)
  end
  @test any(!iszero, @view gradient.grad[1].entity_encoder.weight[:, 52:64])
+end
+
+@testset "offline gradients stay inside uneven catalogs including a wait-only state" begin
+ scores = Float32[0, 0, 1200, -1000, 0, 1000]
+ offsets = [1, 3, 4, 7]
+ actions = [2, 3, 4]
+ result = Flux.withgradient(s -> War1gusAI._catalog_loss(s, offsets, actions) / 3f0, scores)
+ @test result.val ≈ (log(2f0) + 2000f0) / 3f0
+ @test result.grad[1] ≈ Float32[0.5, -0.5, 0, -1, 0, 1] ./ 3f0
 end
 
 @testset "semantic candidate features preserve packed CPU gradients" begin

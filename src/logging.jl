@@ -1,6 +1,5 @@
 const EVENT_LOGGER_LOCK = ReentrantLock()
 const EVENT_LOGGER_LIFECYCLE_LOCK = ReentrantLock()
-const EVENT_LOGGER = Ref{Any}(nothing)
 
 mutable struct EventLogger
   lock::ReentrantLock
@@ -13,6 +12,8 @@ mutable struct EventLogger
   mirror_to_stdout::Bool
   task::Union{Nothing,Task}
 end
+
+const EVENT_LOGGER = Ref{Union{Nothing,EventLogger}}(nothing)
 
 function state_directory()::String
   state_home = get(ENV, "XDG_STATE_HOME", "")
@@ -93,9 +94,9 @@ function _json_value!(output::IO, value, depth::Int=0)::Nothing
   elseif value isa Bool
     write(output, value ? "true" : "false")
   elseif value isa Integer
-    write(output, string(value))
+    write_json_integer(output, value)
   elseif value isa AbstractFloat
-    isfinite(value) ? write(output, string(value)) : write(output, "null")
+    isfinite(value) ? print(output, value) : write(output, "null")
   elseif value isa AbstractString
     _json_string!(output, value)
   elseif value isa Symbol
