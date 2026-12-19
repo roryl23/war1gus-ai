@@ -4,6 +4,8 @@
 using Random
 using Sockets
 include(joinpath(@__DIR__, "src", "training_temperature.jl"))
+include("tools/json.jl")
+include("tools/process.jl")
 
 const DEFAULT_WALL_TIMEOUT_SECONDS = 7200
 const REQUIRED_OPTIONS = (:launcher, :data_dir, :matches, :workers, :timeout_cycles, :seed,
@@ -310,54 +312,7 @@ function build_match_command(options, match)
  return Cmd(command), environment, paths
 end
 
-function json_escape(value::AbstractString)
- output = IOBuffer()
- for character in value
-  if character == '"'
-   write(output, "\\\"")
-  elseif character == '\\'
-   write(output, "\\\\")
-  elseif character == '\n'
-   write(output, "\\n")
-  elseif character == '\r'
-   write(output, "\\r")
-  elseif character == '\t'
-   write(output, "\\t")
-  elseif UInt32(character) < 0x20
-   print(output, "\\u", lpad(string(UInt32(character), base=16), 4, '0'))
-  else
-   write(output, character)
-  end
- end
- return String(take!(output))
-end
-
-function json_value(value)
- value === nothing && return "null"
- value isa Bool && return value ? "true" : "false"
- value isa Integer && return string(value)
- value isa AbstractFloat && return isfinite(value) ? string(value) : "null"
- value isa AbstractString && return "\"$(json_escape(value))\""
- if value isa AbstractDict
-  return "{" * join((json_value(String(key)) * ":" * json_value(item) for (key, item) in pairs(value)), ",") * "}"
- elseif value isa NamedTuple
-  return "{" * join((json_value(String(key)) * ":" * json_value(item) for (key, item) in pairs(value)), ",") * "}"
- elseif value isa AbstractVector || value isa Tuple
-  return "[" * join((json_value(item) for item in value), ",") * "]"
- end
- return "null"
-end
 json_line(type::AbstractString; fields...) = json_value((; type=type, fields...))
-
-include(joinpath(@__DIR__, "src", "json.jl"))
-function child_json_object(line::AbstractString)
- try
-  object = parse_json_object(line)
-  return get(object, "type", nothing) isa AbstractString ? object : nothing
- catch
-  return nothing
- end
-end
 
 const TERMINAL_NUMERIC_FIELDS = (
  "trainable_player", "seed", "cycles", "kills", "razings", "gold", "wood",
@@ -380,14 +335,6 @@ function collect_result_events(paths)
  isfile(paths.ai_log) || return events
  append!(events, collect_events_of_type(eachline(paths.ai_log), "error"))
  return events
-end
-
-function child_environment(overrides::AbstractDict{String,String})::Dict{String,String}
- environment = Dict{String,String}(ENV)
- delete!(environment, "LD_LIBRARY_PATH")
- delete!(environment, "LD_PRELOAD")
- merge!(environment, overrides)
- return environment
 end
 
 function require_rollout_terminal(events, match; expected_map::AbstractString=match.map)
@@ -502,28 +449,6 @@ function require_available_port(port::Int)
  return nothing
 end
 
-"""Run one launcher in its own Linux process group and reap it on every exit path."""
-function run_match_process(command, environment, child_log, timeout_seconds::Int)
- spawned = run(pipeline(detach(setenv(command, child_environment(environment))),
-   stdout=child_log, stderr=child_log); wait=false)
- leader = spawned isa Base.Process ? spawned : first(spawned.processes)
- group_id = getpid(leader)
- timed_out = false
- try
-  timed_out = timedwait(() -> !process_running(leader), timeout_seconds; pollint=0.1) == :timed_out
- finally
-  # Detached processes have a private process group. Kill it even if the launcher
-  # exited first, since the Julia server may otherwise outlive its parent.
-  # Preserve the group ID: getpid(leader) fails once the launcher has exited.
-  result = ccall(:kill, Cint, (Cint, Cint), -group_id, Base.SIGKILL)
-  kill_errno = result == 0 ? 0 : Base.Libc.errno()
-  wait(spawned)
-  (result == 0 || kill_errno == Base.Libc.ESRCH) ||
-   throw(SystemError("kill launcher process group $group_id", kill_errno))
- end
- return timed_out, leader.exitcode
-end
-
 function run_one_match(options, match, output, output_lock)
  command, environment, paths = build_match_command(options, match)
  mkpath(dirname(paths.root))
@@ -591,12 +516,9 @@ end
 
 function sync_runtime_files(options)
  source_dir = abspath(joinpath(@__DIR__, "..", "..", ".."))
- script = joinpath(source_dir, "cmake", "sync-runtime.cmake")
- isfile(script) || throw(ArgumentError("runtime sync script is missing: $script"))
  data_dir = abspath(options.data_dir)
  try
-  run(addenv(`cmake -DWAR1GUS_SOURCE_DIR=$source_dir -DWAR1GUS_DATA_DIR=$data_dir -P $script`,
-   "LD_LIBRARY_PATH" => nothing))
+  sync_runtime(source_dir, data_dir)
  catch error
   throw(ErrorException("runtime sync failed for --data-dir $(options.data_dir): $(sprint(showerror, error))"))
  end

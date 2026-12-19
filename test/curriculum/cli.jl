@@ -1,0 +1,49 @@
+@testset "Reject invalid collection options before launching or creating output" begin
+ mktempdir() do dir
+  output = joinpath(dir, "unused")
+  readable = joinpath(dir, "checkpoint.bin")
+  write(readable, "private test input")
+  function reject(args, reason)
+   diagnostic = joinpath(dir, "stderr")
+   status = open(diagnostic, "w") do log
+    redirect_stderr(log) do
+     C.main([args; "--output"; output])
+    end
+   end
+   @test status == 2
+   @test occursin(reason, read(diagnostic, String))
+   @test !ispath(output)
+  end
+  for (mode, scenario) in (("evaluate", "match"), ("collect", "economy"), ("repromote", "match"), ("combine", "match"))
+   reject([mode, "--scenario", scenario, "--opponent-ai", "passive"], "passive requires collect --scenario match")
+  end
+  common = ["--cycles", "256", "--race", "human", "--seat", "0", "--seed", "5301", "--runtime", dir,
+            "--engine", readable, "--binary", readable, "--reports", readable]
+  for (mode, scenario, threshold, reason) in (
+    ("evaluate", "match", "8", "positive values require collect --scenario match"),
+    ("collect", "economy", "8", "positive values require collect --scenario match"),
+    ("collect", "match", "-1", "--prefix-cycles must be >=0"),
+    ("collect", "match", "256", "--prefix-cycles must be below --cycles"),
+    ("combine", "match", "8", "positive values require collect --scenario match"),
+    ("repromote", "match", "8", "positive values require collect --scenario match"))
+   reject([mode; "--scenario"; scenario; "--prefix-cycles"; threshold; common; "--checkpoint"; readable], reason)
+  end
+  for (path, reason) in ((joinpath(dir, "missing.bin"), "required path missing"), (dir, "readable checkpoint file"))
+   reject(["collect"; "--scenario"; "match"; "--prefix-cycles"; "8"; common; "--checkpoint"; path], reason)
+  end
+  args = ["collect"; common; "--checkpoint"; readable; "--output"; output]
+  magic = C.scenario_config(C.parse_options([args; "--scenario=magic"; "--magic-spell"; "spell-slow"]))
+  @test magic["magicActor"] == "unit-spider"
+  @test magic["magicSourceActor"] == "unit-medivh"
+  control = C.scenario_config(C.parse_options([args; "--scenario"; "control"; "--control-key"; "human:owned-hero-summon:unit-daemon:move"]))
+  @test control["control"]["caster"] == "unit-medivh"
+  @test control["control"]["upgrade"] == "upgrade-daemon"
+ end
+end
+
+@testset "Historical reports and mixed diagnostics" begin
+ events = C.parse_events(["engine starting", "{truncated", "{}", raw"""{"type":"step","path":"caf\u00e9/\ud834\udd1e","words":[4294967295,0,true,null]}"""])
+ @test only(events)["path"] == "café/\U0001d11e"
+ @test parse_json_object(json_value(only(events))) == only(events)
+ @test_throws ArgumentError parse_json_object(raw"""{"invalid":"\ud800"}""")
+end

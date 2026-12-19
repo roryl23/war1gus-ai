@@ -326,7 +326,7 @@ For a fresh passive-opponent **training** match (not a heldout evaluation),
 choose a new private output path and an unused collection checkpoint:
 
 ```sh
-HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" python3 curriculum.py collect \
+HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" julia --project=. curriculum.jl collect \
   --scenario match --opponent-ai passive --race human --seat 0 --seed 5601 \
   --size 128 --starting-workers 5 --starting-roads 0 \
   --gold 2000 --wood 1000 --cycles 24000 --prefix-cycles 0 \
@@ -351,7 +351,7 @@ must never be reported as actions the learned policy selected.
 For example, with an independently generated map and frozen private checkpoint:
 
 ```sh
-HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" python3 curriculum.py collect \
+HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" julia --project=. curriculum.jl collect \
   --scenario match --race orc --seat 1 --seed 5406 \
   --size 128 --starting-workers 5 --starting-roads 0 --cycles 24000 \
   --prefix-cycles 320 \
@@ -412,7 +412,7 @@ for mode in collect evaluate; do
     race=$1 seat=$2 seed=$3
     checkpoint=$PRIVATE_V7
     if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V7; fi
-    HOME="$PRIVATE_HOME" python3 curriculum.py "$mode" \
+    HOME="$PRIVATE_HOME" julia --project=. curriculum.jl "$mode" \
       --scenario match --race "$race" --seat "$seat" --seed "$seed" \
       --size 64 --starting-workers 3 --cycles 24000 \
       --runtime "$PRIVATE_RUNTIME" --checkpoint "$checkpoint" \
@@ -450,7 +450,7 @@ for mode in collect evaluate; do
     race=$1 seat=$2 seed=$3
     checkpoint=$PRIVATE_V7
     if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V7; fi
-    HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" python3 curriculum.py "$mode" \
+    HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" julia --project=. curriculum.jl "$mode" \
       --scenario match --race "$race" --seat "$seat" --seed "$seed" \
       --size 128 --starting-workers 5 --starting-roads 0 --cycles 24000 \
       --runtime "$PRIVATE_RUNTIME" --checkpoint "$checkpoint" \
@@ -525,11 +525,11 @@ checkpoint learned cancellations.
 : "${PRIVATE_ENGINE:?Set PRIVATE_ENGINE to the native Stratagus executable}"
 : "${PRIVATE_AI_BINARY:?Set PRIVATE_AI_BINARY to the War1gusAI executable}"
 : "${PROOF_ROOT:?Set PROOF_ROOT to a private directory for new runs}"
-python3 "$AI_ROOT/curriculum.py" collect --scenario cancellation \
+julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" collect --scenario cancellation \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
   --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
   --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/human-collect"
-python3 "$AI_ROOT/curriculum.py" evaluate --scenario cancellation \
+julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" evaluate --scenario cancellation \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
   --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
   --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/human-evaluate"
@@ -561,7 +561,7 @@ Re-score existing completed collection logs without overwriting the original
 reports or demonstrations:
 
 ```sh
-python3 "$AI_ROOT/curriculum.py" repromote \
+julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" repromote \
   --reports "$PROOF_ROOT/human-collect/capabilities.result.json" \
             "$PROOF_ROOT/orc-collect/capabilities.result.json" \
   --output "$PROOF_ROOT/repromoted"
@@ -626,12 +626,12 @@ keys are rejected. For example, collect and independently evaluate a human
 trained actor's move opportunity with private paths:
 
 ```sh
-python3 "$AI_ROOT/curriculum.py" collect --scenario control \
+julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" collect --scenario control \
   --control-key human:owned-trained:unit-footman:move \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
   --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
   --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/footman-control-collect"
-python3 "$AI_ROOT/curriculum.py" evaluate --scenario control \
+julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" evaluate --scenario control \
   --control-key human:owned-trained:unit-footman:move \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
   --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
@@ -668,6 +668,15 @@ writer before exit; `engine.model.jsonl` is written directly, not copied from
 the temporary runtime.
 
 ## Julia tests
+
+Run the standalone curriculum tests in `nix develop` without loading Flux or CUDA:
+
+```sh
+julia --project=. test/curriculum_tests.jl
+```
+
+The native save checks use `gzip`; teacher interaction tests use Lua 5.1.
+These tests replay observations and exercise generated maps without launching Stratagus.
 
 From this submodule directory, run the Julia suite on Windows or Linux:
 
@@ -820,7 +829,7 @@ nix develop
 a `stop` line or end of input shuts it down. The flake check exercises that
 lifecycle with a temporary state directory. In `nix develop`, use `bash run.sh`
 to run edited Julia sources without rebuilding the application. The shell
-provides Julia, CMake, Python/pytest and Lua 5.1. Julia writes development
+provides Julia, CMake, gzip and Lua 5.1. Julia writes development
 caches to `.julia/` and reads packages from the same immutable depot as the
 application build. The complete Julia test suite above also needs War1gus maps.
 
@@ -861,8 +870,8 @@ resources relative to its current directory before processing `-d`; an
 absolute `-d` alone does not repair a launch from an unrelated cwd.
 
 Select `war1gus-ai` for a computer player. The game supplies its packaged
-server. The coordinator and `curriculum.py` default to this repository's
-`result/bin/War1gusAI`; `curriculum.py` also accepts `--binary` and `--engine`.
+server. The coordinator and `curriculum.jl` default to this repository's
+`result/bin/War1gusAI`; `curriculum.jl` also accepts `--binary` and `--engine`.
 Set `WAR1GUS_AI_BINARY` to override the executable for all three.
 The child process starts only when an AI player needs it and closes when the
 game ends. `--train` enables online training; `--reset-train` deliberately

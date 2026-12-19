@@ -9,6 +9,15 @@ function json_skip!(cursor::JsonCursor)
   cursor.index = nextind(cursor.text, cursor.index)
  end
 end
+function json_hex_word!(cursor::JsonCursor)
+ start = cursor.index
+ for _ in 1:4
+  cursor.index <= lastindex(cursor.text) && isxdigit(cursor.text[cursor.index]) ||
+   throw(ArgumentError("invalid Unicode escape"))
+  cursor.index = nextind(cursor.text, cursor.index)
+ end
+ return parse(Int, SubString(cursor.text, start, prevind(cursor.text, cursor.index)); base=16)
+end
 function json_string!(cursor::JsonCursor)
  cursor.text[cursor.index] == '"' || throw(ArgumentError("expected JSON string"))
  cursor.index = nextind(cursor.text, cursor.index)
@@ -34,13 +43,18 @@ function json_string!(cursor::JsonCursor)
    elseif escape == 't'
     write(output, '\t')
    elseif escape == 'u'
-    start = cursor.index
-    for _ in 1:4
-     cursor.index <= lastindex(cursor.text) && isxdigit(cursor.text[cursor.index]) ||
-      throw(ArgumentError("invalid Unicode escape"))
-     cursor.index = nextind(cursor.text, cursor.index)
+    code = json_hex_word!(cursor)
+    if 0xd800 <= code <= 0xdbff
+     startswith(SubString(cursor.text, cursor.index), "\\u") ||
+      throw(ArgumentError("missing low surrogate"))
+     cursor.index += 2
+     low = json_hex_word!(cursor)
+     0xdc00 <= low <= 0xdfff || throw(ArgumentError("invalid low surrogate"))
+     code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+    elseif 0xdc00 <= code <= 0xdfff
+     throw(ArgumentError("unpaired low surrogate"))
     end
-    write(output, "\\u", SubString(cursor.text, start, prevind(cursor.text, cursor.index)))
+    write(output, Char(code))
    else
     throw(ArgumentError("invalid JSON escape"))
    end

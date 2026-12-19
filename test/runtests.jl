@@ -6,3 +6,4 @@ include("logger_tests.jl")
 include("policy_tests.jl")
 
 include("orchestration_tests.jl")
+include("curriculum_tests.jl")
