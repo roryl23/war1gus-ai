@@ -304,16 +304,18 @@ function _mode_from_environment()::Symbol
  throw(ArgumentError("WAR1GUS_AI_MODE has an unknown value: $value"))
 end
 
-function parse_server_args(args::AbstractVector{<:AbstractString}=ARGS)::Tuple{String,Int,Symbol}
+function parse_server_args(args::AbstractVector{<:AbstractString}=ARGS)
  host = DEFAULT_HOST
  port = DEFAULT_PORT
  mode = _mode_from_environment()
+ profile = nothing
  explicit_mode = false
  index = 1
  while index <= length(args)
   argument = args[index]
   if argument == "--host"
-   index == length(args) && throw(ArgumentError("--host requires a value"))
+   (index == length(args) || startswith(args[index+1], "--")) &&
+    throw(ArgumentError("--host requires a value"))
    index += 1
    host = args[index]
   elseif startswith(argument, "--host=")
@@ -327,8 +329,17 @@ function parse_server_args(args::AbstractVector{<:AbstractString}=ARGS)::Tuple{S
   elseif startswith(argument, "--port=")
    port = tryparse(Int, argument[8:end])
    isnothing(port) && throw(ArgumentError("--port must be an integer"))
+  elseif argument == "--skirmish" || startswith(argument, "--skirmish=")
+   mode == MODE_INFERENCE ||
+    throw(ArgumentError("--skirmish cannot be combined with another mode or WAR1GUS_AI_MODE"))
+   strip(get(ENV, "WAR1GUS_AI_EVAL_TRAINING_MIXTURE", "")) == "1" &&
+    throw(ArgumentError("--skirmish conflicts with WAR1GUS_AI_EVAL_TRAINING_MIXTURE"))
+   profile = argument == "--skirmish" ? "hard" : String(chopprefix(argument, "--skirmish="))
+   profile in SKIRMISH_PROFILES || throw(ArgumentError("expected --skirmish=easy|normal|hard"))
+   explicit_mode = true
+   mode = MODE_SKIRMISH
   elseif argument in ("--train", "--reset-train", "--league-train", "--league-evaluate")
-   explicit_mode && throw(ArgumentError("only one training mode may be selected"))
+   explicit_mode && throw(ArgumentError("only one AI mode may be selected"))
    explicit_mode = true
    mode = if argument == "--train"
     MODE_TRAIN
@@ -345,12 +356,12 @@ function parse_server_args(args::AbstractVector{<:AbstractString}=ARGS)::Tuple{S
   index += 1
  end
  1 <= port <= typemax(UInt16) || throw(ArgumentError("port must be between 1 and 65535"))
- return host, port, mode
+ return host, port, mode, profile
 end
 
 function real_main(args::AbstractVector{<:AbstractString}=ARGS)::Nothing
- host, port, mode = parse_server_args(args)
- trainer = create_trainer(mode=mode, seed=training_seed_from_environment())
+ host, port, mode, profile = parse_server_args(args)
+ trainer = create_trainer(; mode, profile)
  serve(host, port; trainer=trainer)
  return nothing
 end

@@ -17,13 +17,19 @@ const MAX_STATE_WORDS = 1_048_576
 const MAX_ENTITY_COUNT = div(MAX_STATE_WORDS - STATE_HEADER_WORDS, ENTITY_WORDS)
 const CANDIDATE_KIND_COUNT = 19
 const CANDIDATE_VERB_COUNT = 27
-const CANDIDATE_FEATURE_COUNT = 10 + CANDIDATE_KIND_COUNT + CANDIDATE_VERB_COUNT + 32 + CANDIDATE_VERB_COUNT + 16
+const ECONOMY_FEATURE_COUNT = 4
+const ACTOR_MASK_OFFSET = 10 + CANDIDATE_KIND_COUNT + CANDIDATE_VERB_COUNT + 32
+const _ATTACK_OFFER_COLUMN = ACTOR_MASK_OFFSET + 13
+const ECONOMY_OFFSET = ACTOR_MASK_OFFSET + CANDIDATE_VERB_COUNT + 16
+const ECONOMY_COLUMNS = (ECONOMY_OFFSET + 1):(ECONOMY_OFFSET + ECONOMY_FEATURE_COUNT)
+const RESERVE_COLUMN = last(ECONOMY_COLUMNS) + 1
+const CANDIDATE_FEATURE_COUNT = RESERVE_COLUMN
 const EMBED_DIM = 48
 const HIDDEN_DIM = 96
-const CHECKPOINT_VERSION = 8
+const CHECKPOINT_VERSION = 10
 const CATALOG_VERSION = 10
 const REWARD_VERSION = 4
-const POLICY_VERSION = 6
+const POLICY_VERSION = 8
 const PPO_VERSION = 1
 const DEFAULT_RANDOM_SEED = 0x574131
 const DEFAULT_BATCH_SIZE = 128
@@ -48,6 +54,7 @@ function training_seed_from_environment()::Int
  return seed
 end
 const MODE_INFERENCE = :inference
+const MODE_SKIRMISH = :skirmish
 const MODE_TRAIN = :train
 const MODE_RESET_TRAIN = :reset_train
 const MODE_LEAGUE = :league
@@ -242,7 +249,10 @@ Flux.@layer AiPolicy
 
 function create_policy(; seed::Integer=DEFAULT_RANDOM_SEED)
  rng = MersenneTwister(seed)
- init = (dimensions...) -> Flux.glorot_uniform(rng, dimensions...)
+ return _build_policy((dimensions...) -> Flux.glorot_uniform(rng, dimensions...))
+end
+
+function _build_policy(init)
  return AiPolicy(
   Dense(HEADER_FEATURE_COUNT => EMBED_DIM, tanh; init),
   Dense(ENTITY_FEATURE_COUNT => EMBED_DIM, tanh; init),
@@ -273,12 +283,16 @@ end
 
 # Roads belong to the neutral player, including those next to enemy bases.
 # Check proximity to an owned hall rather than counting everyone's roads.
-function _nearby_road(entities, hall)
+function _nearby_roads(entities, hall, limit)
+ count = 0
  for entity in entities
   road = entity.words
-  road[4] == 14 && max(_gap(road[5], hall[5]), _gap(road[6], hall[6])) <= 8 && return true
+  if road[4] == 14 && max(_gap(road[5], hall[5]), _gap(road[6], hall[6])) <= 8
+   count += 1
+   count == limit && break
+  end
  end
- return false
+ return count
 end
 
 # Mean pooling can hide the only builder or idle producer among hundreds of
@@ -302,7 +316,7 @@ function _header_features(observation::StateObservation)
     wood += action == 20 && w[15] == 2
     builders += action == 17
    elseif role == 2
-    road || (road = _nearby_road(observation.entities, w))
+    road || (road = _nearby_roads(observation.entities, w, 1) > 0)
    elseif role == 3
     farms += 1
    elseif role == 4
@@ -439,8 +453,48 @@ end
 # As for isolated entity goals, never interpret structural ordinals as measurements.
 _tactical_features(candidate, ::Nothing) = ntuple(_ -> 0f0, Val(16))
 
+# Same byte-wise FNV-1a as Lua StableHash32. ActionIdentity includes the
+# verb, so a build candidate cannot be compared to a bare unit type hash.
+_action_hash(name) = foldl((a, b) -> (a ⊻ b) * UInt32(16777619), codeunits(name); init=UInt32(2166136261))
+const FARM_ACTIONS = _action_hash.(("build-at:unit-human-farm", "build-at:unit-orc-farm"))
+const BARRACKS_ACTIONS = _action_hash.(("build-at:unit-human-barracks", "build-at:unit-orc-barracks"))
+
+# Cross the current economic state with the actual menu. In particular,
+# neutral roads never contribute to the action's owned-unit count. A town
+# hall can offer construction when it cannot recruit (and vice versa).
+@inline function _economy_features!(out, candidate, observation, header)
+ fill!(out, 0f0)
+ w = candidate.words
+ actor = candidate_actor(candidate)
+ (isnothing(observation) || actor == 0 || !(w[1] in (13, 14))) && return
+ unit = observation.entities[actor].words
+ unit[3] == 0 || return
+ role = unit[4]
+ if w[1] == 13 && role == 2 && !iszero(w[13] & (1 << 18)) # build-at offered
+  train = !iszero(w[13] & (1 << 22))
+  roads = iszero(header[36]) ? 0 : _nearby_roads(observation.entities, unit, train ? 1 : 17)
+  # Distinguish a stalled settlement from a new map with unassigned
+  # workers. Don't penalize the hall for density if it can also recruit.
+  out[1] = roads == 0 && header[26] + header[27] > 0f0
+  out[2] = Float32(max(0, roads - 1)) / 16f0
+ elseif w[1] == 14 && role == 1
+  if w[8] == 19
+   # Word 11 counts finished products. The roster includes foundations.
+   if w[4] in FARM_ACTIONS
+    out[3] = 4f0 * header[30] > w[11]
+   elseif w[4] in BARRACKS_ACTIONS
+    out[3] = 2f0 * header[31] > w[11]
+   end
+  elseif w[8] == 15 || w[8] == 11
+   same, other = w[8] == 15 ? (header[26], header[27]) : (header[27], header[26])
+   out[4] = iszero(same) && !iszero(other)
+  end
+ end
+ return nothing
+end
+
 # Write the long one-hot and bit fields directly into their final column.
-@inline function _candidate_features!(output::AbstractVector{Float32}, candidate::CandidateObservation, observation)
+@inline function _candidate_features!(output::AbstractVector{Float32}, candidate::CandidateObservation, observation, header)
  words = candidate.words
  @inbounds begin
   output[1] = _bounded(words[1], 13)
@@ -465,19 +519,25 @@ _tactical_features(candidate, ::Nothing) = ntuple(_ -> 0f0, Val(16))
    output[argument_offset+bit+1] = Float32(!iszero(words[4] & (UInt32(1) << bit)))
   end
   for bit in 0:CANDIDATE_VERB_COUNT-1
-   output[argument_offset+32+bit+1] = Float32(!iszero(words[13] & (UInt32(1) << bit)))
+   output[ACTOR_MASK_OFFSET+bit+1] = Float32(!iszero(words[13] & (UInt32(1) << bit)))
   end
   tactical = _tactical_features(candidate, observation)
   for index in eachindex(tactical)
-   output[argument_offset+32+CANDIDATE_VERB_COUNT+index] = tactical[index]
+   output[ACTOR_MASK_OFFSET+CANDIDATE_VERB_COUNT+index] = tactical[index]
   end
+  _economy_features!(@view(output[ECONOMY_COLUMNS]), candidate, observation, header)
+  # Cross an idle actor's attack offer with a reserve of at least three idle
+  # troops. A lone recruit must not displace a worker or the next training job.
+  output[RESERVE_COLUMN] = words[1] == 13 && !iszero(output[_ATTACK_OFFER_COLUMN]) &&
+   !iszero(tactical[1]) && header[35] >= 3f0 / 8
  end
  return output
 end
 
-encode_candidate(candidate::CandidateObservation, observation=nothing)::Vector{Float32} =
- _candidate_features!(Vector{Float32}(undef, CANDIDATE_FEATURE_COUNT), candidate, observation)
-ChainRulesCore.@non_differentiable encode_candidate(::CandidateObservation, ::StateObservation)
+encode_candidate(candidate::CandidateObservation, observation=nothing,
+                 header=isnothing(observation) ? nothing : _header_features(observation))::Vector{Float32} =
+ _candidate_features!(Vector{Float32}(undef, CANDIDATE_FEATURE_COUNT), candidate, observation, header)
+ChainRulesCore.@non_differentiable encode_candidate(::CandidateObservation, ::StateObservation, ::Vector{Float32})
 
 # The workspace owns all batch storage. It is not part of Flux.@layer (or any checkpoint),
 # and a session never shares it with another session or the PPO worker.
@@ -570,7 +630,7 @@ function _inference_scores!(
  end
 
  @inbounds for (column, candidate) in enumerate(observation.candidates)
-  _candidate_features!(@view(workspace.candidate_input[:, column]), candidate, observation)
+  _candidate_features!(@view(workspace.candidate_input[:, column]), candidate, observation, header_features)
  end
  candidate_layer = policy.candidate_encoder
  @views mul!(
@@ -649,20 +709,13 @@ function _entity_embeddings(policy::AiPolicy, observation::StateObservation)
 end
 
 function _encoded_context(policy::AiPolicy, observation::StateObservation)
- header_embedding = policy.header_encoder(encode_header(observation))
- entity_embeddings = _entity_embeddings(policy, observation)
- return header_embedding, entity_embeddings
+ header = encode_header(observation)
+ return policy.header_encoder(header), _entity_embeddings(policy, observation), header
 end
 
 function _entity_context(entity_embeddings)
  return isempty(entity_embeddings) ? zeros(Float32, EMBED_DIM) :
         reduce(+, entity_embeddings) ./ Float32(length(entity_embeddings))
-end
-
-function _global_context(policy::AiPolicy, observation::StateObservation)
- header_embedding, entity_embeddings = _encoded_context(policy, observation)
- isempty(entity_embeddings) && return header_embedding, entity_embeddings
- return header_embedding .+ _entity_context(entity_embeddings), entity_embeddings
 end
 
 function _entity_embedding_or_zero(entity_embeddings, index::Integer)
@@ -673,10 +726,11 @@ function _candidate_score(
  policy::AiPolicy,
  candidate::CandidateObservation,
  observation::StateObservation,
+ header,
  global_context,
  entity_embeddings,
 )
- candidate_embedding = policy.candidate_encoder(encode_candidate(candidate, observation))
+ candidate_embedding = policy.candidate_encoder(encode_candidate(candidate, observation, header))
  actor_embedding = _entity_embedding_or_zero(entity_embeddings, candidate_actor(candidate))
  target_embedding = _entity_embedding_or_zero(entity_embeddings, candidate_target(candidate))
  return only(policy.score_head(vcat(global_context, candidate_embedding, actor_embedding, target_embedding))) +
@@ -686,11 +740,11 @@ end
 """Compute all actor and critic outputs from one shared state encoding."""
 function _policy_forward(policy::AiPolicy, observation::StateObservation)
  isempty(observation.candidates) && throw(ArgumentError("terminal states have no selectable candidates"))
- header_embedding, entity_embeddings = _encoded_context(policy, observation)
+ header_embedding, entity_embeddings, header = _encoded_context(policy, observation)
  entity_context = _entity_context(entity_embeddings)
  global_context = header_embedding .+ entity_context
  scores = map(
-  candidate -> _candidate_score(policy, candidate, observation, global_context, entity_embeddings),
+  candidate -> _candidate_score(policy, candidate, observation, header, global_context, entity_embeddings),
   observation.candidates,
  )
  value = only(policy.value_head(vcat(global_context, entity_context)))
@@ -700,8 +754,9 @@ end
 """Score exactly the producer-supplied candidate sequence; no fixed action mask is used."""
 function candidate_scores(policy::AiPolicy, observation::StateObservation)
  isempty(observation.candidates) && throw(ArgumentError("terminal states have no selectable candidates"))
- global_context, entity_embeddings = _global_context(policy, observation)
- return map(candidate -> _candidate_score(policy, candidate, observation, global_context, entity_embeddings), observation.candidates)
+ embedding, entities, header = _encoded_context(policy, observation)
+ context = isempty(entities) ? embedding : embedding .+ _entity_context(entities)
+ return map(c -> _candidate_score(policy, c, observation, header, context, entities), observation.candidates)
 end
 
 function candidate_scores(policy::AiPolicy, state::AbstractVector{<:Integer})
@@ -709,7 +764,7 @@ function candidate_scores(policy::AiPolicy, state::AbstractVector{<:Integer})
 end
 
 function value_estimate(policy::AiPolicy, observation::StateObservation)
- header, embeddings = _encoded_context(policy, observation)
+ header, embeddings, _ = _encoded_context(policy, observation)
  context = _entity_context(embeddings)
  global_context = isempty(embeddings) ? header : header .+ context
  return only(policy.value_head(vcat(global_context, context)))
@@ -928,7 +983,7 @@ function _validate_checkpoint_payload(payload, fresh_optimizer_state)::Nothing
   :model_state, :optimizer_state,
  )
  all(field -> hasproperty(payload, field), required) ||
-  throw(ArgumentError("AI checkpoint is missing v8 policy compatibility metadata; migrate older checkpoints explicitly"))
+  throw(ArgumentError("AI checkpoint is missing policy compatibility metadata; migrate older checkpoints explicitly"))
  payload.version == CHECKPOINT_VERSION || throw(ArgumentError("AI checkpoint version $(payload.version) is unsupported; migrate older checkpoints explicitly"))
  Int(payload.protocol_version) == Int(STATE_VERSION) || throw(ArgumentError("AI checkpoint protocol is incompatible"))
  Int(payload.header_words) == STATE_HEADER_WORDS || throw(ArgumentError("AI checkpoint header shape is incompatible"))
@@ -968,6 +1023,8 @@ function _restore_policy_checkpoint!(payload, policy::AiPolicy, fresh_optimizer_
  end
  return (update_count=Int(payload.update_count), optimizer_state=payload.optimizer_state)
 end
+
+include("skirmish.jl")
 
 function reset_policy_checkpoint!(
  path::AbstractString;
@@ -1027,9 +1084,10 @@ struct PpoWorkerFailure
  backtrace
 end
 
-mutable struct OnlineTrainer{O,R<:AbstractRNG,D,P<:AiPolicy}
- policy::P
- optimizer_state::O
+mutable struct OnlineTrainer{O,R<:AbstractRNG,D,P<:AiPolicy,G}
+ policy::P                  # Published CPU policy; never trained in place.
+ device_policy::G           # Worker-owned GPU policy, or nothing for CPU.
+ optimizer_state::O         # Lives on the training device.
  lock::ReentrantLock
  checkpoint_lock::ReentrantLock
  mode::Symbol
@@ -1146,8 +1204,16 @@ function _remove_league_snapshots!(snapshots::Vector{String})::Nothing
  return nothing
 end
 
-function _save_league_snapshot_locked!(trainer::OnlineTrainer)::String
- path = _write_league_snapshot!(trainer, trainer.policy, trainer.optimizer_state, trainer.update_count)
+function _checkpoint_optimizer(trainer::OnlineTrainer)
+ isnothing(trainer.device_policy) && return trainer.optimizer_state
+ return Base.invokelatest(Flux.cpu_device(), trainer.optimizer_state)
+end
+
+function _save_league_snapshot_locked!(trainer::OnlineTrainer, initial_optimizer=nothing)::String
+ _rethrow_worker_failure_locked!(trainer)
+ _worker_busy_locked(trainer) && throw(ArgumentError("cannot snapshot a running PPO worker"))
+ optimizer = isnothing(initial_optimizer) ? _checkpoint_optimizer(trainer) : initial_optimizer
+ path = _write_league_snapshot!(trainer, trainer.policy, optimizer, trainer.update_count)
  stale, retained = _publish_league_snapshot_locked!(trainer, path)
  _remove_league_snapshots!(stale)
  log_event("league_snapshot"; update_count=trainer.update_count, path, retained)
@@ -1198,6 +1264,15 @@ function _probe_training_device(backend::Symbol)
    device(Float32[0])
    CUDA.allowscalar(false)
    return device, nothing
+  elseif backend == :oneapi
+   @eval import oneAPI
+   return Base.invokelatest() do
+    oneAPI.functional() || return nothing, "oneAPI is not functional"
+    device = Flux.oneAPIDevice()
+    device(Float32[0])
+    oneAPI.allowscalar(false)
+    return device, nothing
+   end
   end
   # A compiled app may have AMDGPU in its image without package sources on disk.
   @eval import AMDGPU
@@ -1214,8 +1289,8 @@ function _probe_training_device(backend::Symbol)
 end
 
 function _select_training_device(requested::Symbol, mode::Symbol, read_only::Bool)
- requested in (:auto, :cpu, :cuda, :amdgpu) ||
-  throw(ArgumentError("training device must be auto, cpu, cuda, or amdgpu: $requested"))
+ requested in (:auto, :cpu, :cuda, :amdgpu, :oneapi) ||
+  throw(ArgumentError("training device must be auto, cpu, cuda, amdgpu, or oneapi: $requested"))
  if read_only || !(mode in (MODE_TRAIN, MODE_RESET_TRAIN, MODE_LEAGUE))
   return Flux.cpu_device(), :cpu, "training is disabled"
  end
@@ -1234,9 +1309,10 @@ end
 function create_trainer(
  ;
  mode::Symbol=MODE_INFERENCE,
- training_device::Symbol=Symbol(lowercase(strip(get(ENV, "WAR1GUS_AI_TRAIN_DEVICE", "auto")))),
- checkpoint_path::AbstractString=default_checkpoint_path(),
- seed::Integer=training_seed_from_environment(),
+ profile::Union{Nothing,String}=mode == MODE_SKIRMISH ? "hard" : nothing,
+ training_device::Symbol=mode == MODE_SKIRMISH ? :cpu : Symbol(lowercase(strip(get(ENV, "WAR1GUS_AI_TRAIN_DEVICE", "auto")))),
+ checkpoint_path::AbstractString=mode == MODE_SKIRMISH ? _skirmish_checkpoint_path() : default_checkpoint_path(),
+ seed::Integer=mode == MODE_SKIRMISH ? DEFAULT_RANDOM_SEED : training_seed_from_environment(),
  gamma::Real=0.9995f0,
  gae_lambda::Real=0.95f0,
  clip_epsilon::Real=0.2f0,
@@ -1246,7 +1322,7 @@ function create_trainer(
  rollout_fragment::Integer=DEFAULT_ROLLOUT_FRAGMENT,
  ppo_epochs::Integer=DEFAULT_PPO_EPOCHS,
  checkpoint_every::Integer=DEFAULT_CHECKPOINT_EVERY,
- train_player::UInt32=_train_player_from_environment(),
+ train_player::UInt32=mode == MODE_SKIRMISH ? UInt32(0) : _train_player_from_environment(),
  league_snapshot_every::Integer=DEFAULT_LEAGUE_SNAPSHOT_EVERY,
  league_max_snapshots::Integer=DEFAULT_LEAGUE_MAX_SNAPSHOTS,
  read_only::Bool=read_only_from_environment(),
@@ -1257,8 +1333,10 @@ function create_trainer(
  league_snapshot_override::Union{Nothing,AbstractString}=league_snapshot_from_environment(),
  policy::Union{Nothing,AiPolicy}=nothing,
 )
- mode in (MODE_INFERENCE, MODE_TRAIN, MODE_RESET_TRAIN, MODE_LEAGUE, MODE_LEAGUE_EVALUATE) ||
+ mode in (MODE_INFERENCE, MODE_SKIRMISH, MODE_TRAIN, MODE_RESET_TRAIN, MODE_LEAGUE, MODE_LEAGUE_EVALUATE) ||
   throw(ArgumentError("unknown AI mode: $mode"))
+ (mode == MODE_SKIRMISH ? profile in SKIRMISH_PROFILES : isnothing(profile)) ||
+  throw(ArgumentError("expected a skirmish profile only in skirmish mode"))
  batch_size > 0 || throw(ArgumentError("PPO batch size must be positive"))
  rollout_fragment > 0 || throw(ArgumentError("PPO rollout fragment length must be positive"))
  ppo_epochs > 0 || throw(ArgumentError("PPO epoch count must be positive"))
@@ -1279,7 +1357,11 @@ function create_trainer(
  selected_temperature = mode in (MODE_TRAIN, MODE_RESET_TRAIN, MODE_LEAGUE) && !read_only ?
                         training_temperature : nothing
 
- selected_policy = if isnothing(policy)
+ selected_policy = if mode == MODE_SKIRMISH
+  isnothing(policy) || throw(ArgumentError("use WAR1GUS_AI_CHECKPOINT to override the skirmish policy"))
+  read_only = true
+  _new_skirmish_policy()
+ elseif isnothing(policy)
   create_policy(seed=seed)
  elseif Flux.get_device_type(policy) <: Flux.CPUDevice
   policy
@@ -1289,13 +1371,16 @@ function create_trainer(
  selected_path = String(checkpoint_path)
  selected_league_path = abspath(String(league_path))
  selected_override = isnothing(league_snapshot_override) ? nothing : abspath(String(league_snapshot_override))
- optimizer = _ppo_optimizer()
- fresh_optimizer_state = Flux.setup(optimizer, selected_policy)
- restored = if mode == MODE_RESET_TRAIN && !read_only
-  reset_policy_checkpoint!(selected_path; league_path=selected_league_path)
-  (update_count=0, optimizer_state=fresh_optimizer_state)
+ restored = if mode == MODE_SKIRMISH
+  _restore_skirmish!(selected_policy, selected_path, profile)
  else
-  load_policy_checkpoint!(selected_path, selected_policy, fresh_optimizer_state)
+  fresh_optimizer_state = Flux.setup(_ppo_optimizer(), selected_policy)
+  if mode == MODE_RESET_TRAIN && !read_only
+   reset_policy_checkpoint!(selected_path; league_path=selected_league_path)
+   (update_count=0, optimizer_state=fresh_optimizer_state)
+  else
+   load_policy_checkpoint!(selected_path, selected_policy, fresh_optimizer_state)
+  end
  end
  selected_device, selected_backend, fallback = _select_training_device(training_device, mode, read_only)
  log_event(
@@ -1303,8 +1388,14 @@ function create_trainer(
   requested=String(training_device), selected=String(selected_backend),
   mode=String(mode), read_only, fallback,
  )
+ device_policy, optimizer_state = if selected_backend == :cpu
+  nothing, restored.optimizer_state
+ else
+  # The device probe may just have loaded the backend's Flux extension.
+  Base.invokelatest(selected_device, (selected_policy, restored.optimizer_state))
+ end
  trainer = OnlineTrainer(
-  selected_policy, restored.optimizer_state, ReentrantLock(), ReentrantLock(), mode, read_only,
+  selected_policy, device_policy, optimizer_state, ReentrantLock(), ReentrantLock(), mode, read_only,
   eval_training_mixture,
   selected_temperature,
   selected_device, selected_backend, Float32(gamma), Float32(gae_lambda), Float32(clip_epsilon), Float32(value_coefficient),
@@ -1319,7 +1410,7 @@ function create_trainer(
   _refresh_league_snapshots!(trainer)
   !isnothing(selected_override) && _load_frozen_policy(trainer, selected_override)
   if isempty(trainer.league_snapshots) && isnothing(selected_override)
-   is_training(trainer) ? _save_league_snapshot_locked!(trainer) :
+   is_training(trainer) ? _save_league_snapshot_locked!(trainer, restored.optimizer_state) :
    throw(ArgumentError("league evaluation requires WAR1GUS_AI_SNAPSHOT or an existing league snapshot"))
   end
   log_event(
@@ -1355,16 +1446,26 @@ end
 
 function save_checkpoint!(trainer::OnlineTrainer)::Nothing
  is_training(trainer) || return nothing
- lock(trainer.checkpoint_lock) do
-  policy, optimizer_state, update_count = lock(trainer.lock) do
-   _rethrow_worker_failure_locked!(trainer)
-   snapshot_policy, snapshot_optimizer = deepcopy((trainer.policy, trainer.optimizer_state))
-   return snapshot_policy, snapshot_optimizer, trainer.update_count
+ while true
+  worker = lock(trainer.checkpoint_lock) do
+   snapshot = lock(trainer.lock) do
+    _rethrow_worker_failure_locked!(trainer)
+    # A GPU worker mutates Adam in place. Wait outside both locks so it can
+    # publish and write its own checkpoint, then capture one complete generation.
+    if !isnothing(trainer.device_policy) && _worker_busy_locked(trainer)
+     return trainer.worker_task::Task
+    end
+    return trainer.policy, _checkpoint_optimizer(trainer), trainer.update_count
+   end
+   snapshot isa Task && return snapshot
+   policy, optimizer_state, update_count = snapshot
+   save_policy_checkpoint!(trainer.checkpoint_path, policy, optimizer_state, update_count)
+   log_event("checkpoint_saved"; checkpoint=abspath(trainer.checkpoint_path), update_count)
+   return nothing
   end
-  save_policy_checkpoint!(trainer.checkpoint_path, policy, optimizer_state, update_count)
-  log_event("checkpoint_saved"; checkpoint=abspath(trainer.checkpoint_path), update_count)
+  isnothing(worker) && return nothing
+  wait(worker)
  end
- return nothing
 end
 
 function _fragment_gae!(targets, advantages, trainer::OnlineTrainer, fragment::TrajectoryFragment)
@@ -1450,7 +1551,7 @@ end
 
 _pending_step_count(trainer::OnlineTrainer)::Int = _pending_step_count(trainer.pending_fragments)
 
-function _train_ppo_snapshot!(
+function _train_ppo_batch!(
  trainer::OnlineTrainer,
  policy::AiPolicy,
  optimizer_state,
@@ -1497,21 +1598,13 @@ function _run_ppo_update_worker!(
 )::Nothing
  started_at = time_ns()
  try
-  if trainer.training_backend != :cpu
-   policy = trainer.training_device(policy)
-   optimizer_state = trainer.training_device(optimizer_state)
-  end
-  loss, step_count = _train_ppo_snapshot!(trainer, policy, optimizer_state, fragments)
-  if trainer.training_backend != :cpu
-   cpu = Flux.cpu_device()
-   policy = cpu(policy)
-   optimizer_state = cpu(optimizer_state)
-  end
+  loss, step_count = _train_ppo_batch!(trainer, policy, optimizer_state, fragments)
+  published = isnothing(trainer.device_policy) ? policy : Flux.cpu_device()(policy)
   update_count, checkpoint_due, league_snapshot_due = lock(trainer.lock) do
    trainer.policy_generation == dispatched_generation ||
     throw(ArgumentError("PPO worker published against an unexpected policy generation"))
-   trainer.policy = policy
-   trainer.optimizer_state = optimizer_state
+   trainer.policy = published
+   isnothing(trainer.device_policy) && (trainer.optimizer_state = optimizer_state)
    trainer.update_count += 1
    trainer.policy_generation += 1
    trainer.last_update_loss = loss
@@ -1522,14 +1615,15 @@ function _run_ppo_update_worker!(
    )
   end
 
+  saved_optimizer = checkpoint_due || league_snapshot_due ? _checkpoint_optimizer(trainer) : nothing
   if checkpoint_due
    lock(trainer.checkpoint_lock) do
-    save_policy_checkpoint!(trainer.checkpoint_path, policy, optimizer_state, update_count)
+    save_policy_checkpoint!(trainer.checkpoint_path, published, saved_optimizer, update_count)
    end
   end
   snapshot_path = nothing
   if league_snapshot_due
-   snapshot_path = _write_league_snapshot!(trainer, policy, optimizer_state, update_count)
+   snapshot_path = _write_league_snapshot!(trainer, published, saved_optimizer, update_count)
    stale, retained = lock(trainer.lock) do
     return _publish_league_snapshot_locked!(trainer, snapshot_path)
    end
@@ -1580,7 +1674,11 @@ function _schedule_pending_update_locked!(trainer::OnlineTrainer; force::Bool=fa
 
  fragments = trainer.pending_fragments
  trainer.pending_fragments = TrajectoryFragment[]
- policy, optimizer_state = deepcopy((trainer.policy, trainer.optimizer_state))
+ policy, optimizer_state = if isnothing(trainer.device_policy)
+  deepcopy((trainer.policy, trainer.optimizer_state))
+ else
+  trainer.device_policy, trainer.optimizer_state
+ end
  dispatched_generation = trainer.policy_generation
  trainer.worker_active = true
  log_event(
@@ -1591,9 +1689,10 @@ function _schedule_pending_update_locked!(trainer::OnlineTrainer; force::Bool=fa
   steps=_pending_step_count(fragments),
   forced=force,
  )
- trainer.worker_task = Threads.@spawn begin
-  _run_ppo_update_worker!(trainer, policy, optimizer_state, fragments, dispatched_generation)
- end
+ # Spawned tasks inherit the caller's world, which may predate the lazy GPU import.
+ trainer.worker_task = Threads.@spawn Base.invokelatest(
+  _run_ppo_update_worker!, trainer, policy, optimizer_state, fragments, dispatched_generation,
+ )
  return true
 end
 

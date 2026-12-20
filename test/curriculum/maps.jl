@@ -113,6 +113,56 @@ end
  @test length(mine_counts) >= 3
 end
 
+@testset "Worker-only matches require four native openings and the requested pacing receipt" begin
+ players = [obj(player=p, race=iseven(p) ? "human" : "orc", active_units=1, gold=2000, wood=1000) for p in 0:3]
+ units = [obj(slot=p["player"], owner=p["player"], active=true, ident=MANIFEST["normal_races"][p["race"]]["worker"])
+          for p in players]
+ append!(units, [obj(slot=4+i, owner=15, active=true, ident="unit-gold-mine", held=50000) for i in 0:3])
+ context = obj(; type="curriculum_initial_context", scenario="match", size=64, forest_tiles=108, players, units)
+ events = [
+  obj(type="curriculum_rng_config", layout_seed=42, lua_seed=42, native_init_seed=C.NATIVE_INIT_SEED, native_mode="InitSyncRand-fixed"),
+  obj(type="curriculum_workers", player=2, requested_primary=1, actual_primary=1, actual_owned=1),
+  obj(type="curriculum_rules", rebalanced_stats=true),
+  obj(type="curriculum_catalog", actor="unit-peasant", verb="build-at", argument="unit-human-first-town-hall"),
+  obj(type="curriculum_catalog_end", player=2, count=1, rebalanced_stats=true),
+  obj(type="curriculum_match_opponents_ready", cycle=1, player=2, local_player=2, opponents=3),
+  [obj(type="curriculum_match_end_stats", player=p, cycle=256) for p in 0:3]...,
+  obj(type="curriculum_end", cycle=256, mode="evaluate", outcome="timeout"),
+  obj(type="simulation_end", headless=true, frames=0, cycles=256)]
+ function observed(receipts...; difficulty=nothing, opening=context, starting_hall=0)
+  args = (; mode="evaluate", scenario="match", seat=2, race="human", starting_workers=1,
+          starting_hall, starting_roads=0, opponent_ai="classic", difficulty, seed=42, size=64, gold=2000, wood=1000)
+  identity = C.curriculum_identity(args.mode, "a"^64)
+  return C.observed_report([receipts..., opening, events...], args, obj(simulationSeed=42), 0, identity, nothing)
+ end
+ result = observed()
+ @test result["completed"]
+ @test !haskey(result["model_identity"], "difficulty")
+ roster = result["initial_context"]["starting_roster"]
+ @test roster["requested_halls_per_force"] == 0
+ @test all(f["observed_workers"] == 1 && f["observed_halls"] == 0 for f in roster["forces"])
+ @test !observed(; starting_hall=1)["completed"]
+ for seat in 0:3
+  wrong = copy(units)
+  wrong[seat+1] = merge(wrong[seat+1], obj(ident="unit-grunt"))
+  @test !observed(; opening=merge(context, obj(units=wrong)))["completed"]
+  hall = obj(slot=8, owner=seat, active=false, ident="unit-$(players[seat+1]["race"])-town-hall")
+  @test !observed(; opening=merge(context, obj(units=[units; hall])))["completed"]
+ end
+ receipt(level, cooldown) = obj(; type="war1gus-ai.difficulty", level, cooldown)
+ for (level, cooldown) in C.DIFFICULTY_COOLDOWNS
+  event = receipt(level, cooldown)
+  paced = observed(event; difficulty=level)
+  @test paced["completed"]
+  @test paced["model_identity"] == merge(result["model_identity"], obj(difficulty=level, cooldown=cooldown))
+  @test !observed(event)["completed"]
+  @test !observed(; difficulty=level)["completed"]
+  @test !observed(event, event; difficulty=level)["completed"]
+  @test !observed(receipt(level, cooldown+1); difficulty=level)["completed"]
+ end
+ @test !observed(receipt("hard", 0); difficulty="easy")["completed"]
+end
+
 @testset "technology starts with live stat witnesses and locked upgrades" begin
  mktempdir() do dir
   for (race, seed) in (("human", 4211), ("orc", 4212))

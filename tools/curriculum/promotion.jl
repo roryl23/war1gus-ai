@@ -445,15 +445,19 @@ function cancellation_context(data, events, path)
     return ready, batches
 end
 
-# v7 and v8 recorded the same state and menus. Accept only the exact archived
+# v7 through v10 recorded the same state and menus. Accept only an exact
 # contract, not a report assembled from compatible-looking individual fields.
 const V7_LEARNING_CONTRACT = obj(state_protocol=5, header_words=22, entity_words=19,
                                 entity_features=64, candidate_words=13, candidate_features=115,
                                 catalog_version=10, policy_version=5, checkpoint_version=7)
+const V8_LEARNING_CONTRACT = obj(state_protocol=5, header_words=22, header_features=38, entity_words=19,
+                                entity_features=64, candidate_words=13, candidate_features=131,
+                                catalog_version=10, policy_version=6, checkpoint_version=8)
+const V9_LEARNING_CONTRACT = merge(V8_LEARNING_CONTRACT, obj(candidate_features=135, policy_version=7, checkpoint_version=9))
 
 function compatible_learning_contract(contract, identity)
     contract isa AbstractDict && all(value -> value isa Int, values(contract)) &&
-        (contract == MANIFEST["learning_contract"] || contract == V7_LEARNING_CONTRACT) || return false
+        contract in (MANIFEST["learning_contract"], V9_LEARNING_CONTRACT, V8_LEARNING_CONTRACT, V7_LEARNING_CONTRACT) || return false
     version = contract["checkpoint_version"]
     return isnothing(identity) || (identity isa AbstractDict &&
         field(identity, "required_checkpoint_version", version) === version)
@@ -512,6 +516,12 @@ function combine(reports, output)
            field(identity, "eval_training_mixture") !== false || field(identity, "rebalanced_stats") !== true ||
            field(data, "completed") !== true || field(field(data, "catalog_audit"), "ok") !== true
             throw(ArgumentError("result lacks a completed greedy checkpoint identity: $path"))
+        end
+        level = field(identity, "difficulty")
+        receipts = [e for e in field(data, "events", ()) if field(e, "type") == "war1gus-ai.difficulty"]
+        if !difficulty_recorded(receipts, level) || field(identity, "cooldown") !== get(DIFFICULTY_COOLDOWNS, level, nothing) ||
+           (!isnothing(level) && field(field(data, "initial_context"), "scenario") != "match")
+            throw(ArgumentError("result has inconsistent difficulty evidence: $path"))
         end
         if isnothing(model_identity)
             model_identity = identity

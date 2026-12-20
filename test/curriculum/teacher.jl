@@ -32,6 +32,7 @@ end
                    war1gusRewardBookkeeping = {}, war1gusAiEnded = {}
                 }}}
                 function AiExternalDecisionAuthority() return true end
+                function GetWar1gusAiServer() return nil end
                 function AiPlayer() return 1 end
                 function DefineAi() end
                 function GetUnits(player)
@@ -310,6 +311,31 @@ end
                 ]
             end
 
+            @testset "Rebuild a depleted army without starving existing production" begin
+                lines = run_match(raw"""
+                    harvesters(3, 2)
+                    put(10, farm)
+                    put(11, barracks, 10).argument = front
+                    gold, wood = 2199, 500
+                    install()
+                    propose()
+                    gold = 2200
+                    propose()
+                    put(12, barracks)
+                    gold = 5000
+                    propose()
+                    slots[12].action, slots[12].argument = 10, front
+                    propose()
+                    put(13, barracks, 10).argument = front
+                    propose()
+                    """)
+                @test proposals(lines) == [
+                    "match:none", "match:2:build-at:unit-orc-barracks",
+                    "match:12:train:unit-grunt", "match:2:build-at:unit-orc-barracks",
+                    "match:none",
+                ]
+            end
+
             @testset "Parallel barracks release only on their own births" begin
                 lines = run_match(raw"""
                     harvesters(5, 2)
@@ -343,6 +369,23 @@ end
                     ("second", 12, 15, "orc:train:unit-grunt"),
                     ("first", 11, 16, "orc:train:unit-grunt"),
                 ]
+            end
+
+            @testset "Finish a nearby base even if our hall is gone: $race" for race in ("human", "orc")
+                lines = run_match(raw"""
+                    slots[1] = nil
+                    put(15, front)
+                    put(20, worker, 1, 0, 2, 14)
+                    put(21, barracks, 1, 0, 3, 31)
+                    install()
+                    propose()
+                    put(1, hall, 13)
+                    put(22, barracks, 1, 0, 2, 16)
+                    propose()
+                    slots[15].action = 6
+                    propose()
+                    """; race)
+                @test proposals(lines) == ["match:15:attack:20", "match:15:attack:22", "match:none"]
             end
 
             @testset "Prefer production over a distant worker but engage close threats" begin

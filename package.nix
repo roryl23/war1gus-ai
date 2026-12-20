@@ -32,7 +32,7 @@ let
     nativeBuildInputs = [ julia ];
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-b+35wpx5PoJjSZmtTX3NGkSJnI4JmjJ5Tc2LH5aJP2Q=";
+    outputHash = "sha256-JLhP/rujQmJwvJEUgxfgoFWtupHKGMbjY3l18iHVbUI=";
     SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
     JULIA_LOAD_PATH = "@:@stdlib";
     JULIA_PKG_SERVER = "https://pkg.julialang.org";
@@ -58,8 +58,18 @@ let
   depot = runCommand "war1gus-ai-julia-depot" {
     nativeBuildInputs = [ patchelf ];
   } ''
-    mkdir -p "$out"
-    ln -s ${fetched}/{registries,packages} "$out/"
+    mkdir -p "$out/packages"
+    ln -s ${fetched}/registries "$out/"
+    ln -s ${fetched}/packages/* "$out/packages/"
+    # PackageCompiler loads extensions even on GPU-less builders and hosts.
+    # MLDataDevices 1.17.10 calls first(drivers()) through devices() unconditionally.
+    rm "$out/packages/MLDataDevices"
+    cp -rs --no-preserve=mode ${fetched}/packages/MLDataDevices "$out/packages/"
+    ext=$(echo "$out"/packages/MLDataDevices/*/ext/oneAPIExt.jl)
+    substitute "$ext" "$ext.new" --replace-fail 'for dev in oneAPI.devices()' \
+      'oneAPI.functional() || return nothing
+        for dev in oneAPI.devices()'
+    mv -f "$ext.new" "$ext"
     cp -rs --no-preserve=mode ${fetched}/artifacts "$out/"
     for tool in "$out"/artifacts/*/bin/*; do
       if isELF "$tool" && patchelf --print-interpreter "$tool" >/dev/null 2>&1; then

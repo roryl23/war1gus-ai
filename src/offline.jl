@@ -24,12 +24,15 @@ function _migrate_checkpoint_payload!(
    payload.candidate_words == 12 && payload.candidate_features == 90 &&
    payload.catalog_version == 10 && payload.reward_version == 4 && payload.policy_version == 4
  else
-  source_version == 7 && payload.protocol_version == 5 && payload.entity_words == 19 &&
-   payload.entity_features == 64 && payload.candidate_words == 13 && payload.candidate_features == 115 &&
-   payload.catalog_version == 10 && payload.reward_version == 4 && payload.policy_version == 5
+  payload.protocol_version == 5 && payload.entity_words == 19 && payload.entity_features == 64 &&
+   payload.candidate_words == 13 && payload.catalog_version == 10 && payload.reward_version == 4 &&
+   ((source_version == 7 && payload.candidate_features == 115 && payload.policy_version == 5) ||
+    (source_version == 8 && payload.candidate_features == 131 && payload.policy_version == 6) ||
+    (source_version == 9 && payload.candidate_features == 135 && payload.policy_version == 7))
  end
+ header_width = source_version >= 8 ? 38 : 22
  compatible && payload.version == source_version && payload.header_words == 22 &&
-  (!hasproperty(payload, :header_features) || payload.header_features === 22) &&
+  (hasproperty(payload, :header_features) ? payload.header_features === header_width : source_version < 8) &&
   payload.max_candidates == MAX_CANDIDATES && payload.ppo_version == PPO_VERSION &&
   isequal(payload.algorithm, PPO_ALGORITHM) && 0 <= payload.update_count <= typemax(Int) ||
   throw(ArgumentError("source checkpoint is not a compatible v$source_version policy"))
@@ -37,9 +40,9 @@ function _migrate_checkpoint_payload!(
  policy = create_policy(; seed)
  # Load into the actual source widths. Unchanged layers are shared with the destination.
  legacy_encoder(width) = Dense(zeros(Float32, EMBED_DIM, width), true, tanh)
- entity_encoder = source_version == 7 ? policy.entity_encoder : legacy_encoder(source_version == 6 ? 52 : 14)
+ entity_encoder = source_version >= 7 ? policy.entity_encoder : legacy_encoder(source_version == 6 ? 52 : 14)
  candidate_width = source_version == 4 ? 12 : Int(payload.candidate_features)
- legacy = AiPolicy(legacy_encoder(22), entity_encoder, legacy_encoder(candidate_width),
+ legacy = AiPolicy(legacy_encoder(header_width), entity_encoder, legacy_encoder(candidate_width),
   policy.score_head, policy.value_head)
  try
   Flux.loadmodel!(legacy, payload.model_state)
@@ -51,16 +54,15 @@ function _migrate_checkpoint_payload!(
    throw(ArgumentError("legacy optimizer state shape is incompatible"))
  end
 
- policy.header_encoder.weight[:, 1:22] .= legacy.header_encoder.weight
- policy.header_encoder.weight[:, 23:end] .= 0f0
+ policy.header_encoder.weight[:, 1:header_width] .= legacy.header_encoder.weight
+ policy.header_encoder.weight[:, header_width+1:end] .= 0f0
  policy.header_encoder.bias .= legacy.header_encoder.bias
  policy.candidate_encoder.bias .= legacy.candidate_encoder.bias
- inference_parity = source_version == 7
+ inference_parity = source_version >= 7
  if inference_parity
-  # v8 only appends strategy and tactical features to v7's existing inputs.
   policy.candidate_encoder.weight[:, 1:candidate_width] .= legacy.candidate_encoder.weight
   policy.candidate_encoder.weight[:, candidate_width+1:end] .= 0f0
-  semantics = "v7 inputs preserved; strategy and tactical weights initialized to zero"
+  semantics = "v$source_version inputs preserved; appended features initialized to zero"
  else
   # v4-v6 used numeric IDs and references. Only v6 had the old goal ordinal
   # and coordinates; keep the coordinates, not the ordinal.
@@ -98,8 +100,8 @@ function _migrate_checkpoint!(source::AbstractString, destination::AbstractStrin
  payload isa NamedTuple && hasproperty(payload, :version) ||
   throw(ArgumentError("legacy checkpoint must include a version"))
  version = payload.version
- version isa Integer && version in 4:7 && (isnothing(source_version) || version == source_version) ||
-  throw(ArgumentError("source checkpoint is not a compatible v$(isnothing(source_version) ? "4, v5, v6, or v7" : source_version) policy"))
+ version isa Integer && version in 4:9 && (isnothing(source_version) || version == source_version) ||
+  throw(ArgumentError("source checkpoint is not a compatible v$(isnothing(source_version) ? "4 through v9" : source_version) policy"))
  return _migrate_checkpoint_payload!(source, destination, payload, Int(version); seed)
 end
 
@@ -204,7 +206,10 @@ const DemonstrationSources = Union{AbstractString,AbstractVector{<:AbstractStrin
 
 include("replay.jl")
 
-function read_demonstrations(sources::DemonstrationSources; wait_stride::Int=1)
+read_demonstrations(sources::DemonstrationSources; wait_stride::Int=1) =
+ _read_demonstrations(sources, wait_stride, nothing)
+
+function _read_demonstrations(sources, wait_stride, game_starts, holdout_from=1)
  wait_stride > 0 || throw(ArgumentError("wait_stride must be positive"))
  samples = NamedTuple{(:observation, :selected, :stage, :command_verb, :command_identity),
   Tuple{StateObservation,Int,String,String,String}}[]
@@ -212,9 +217,14 @@ function read_demonstrations(sources::DemonstrationSources; wait_stride::Int=1)
  # Keep all stages of productive commands, including coordinate selections.
  paths = sources isa AbstractString ? (sources,) : sources
  waits = Ref(0)
- for path in paths
+ for (source, path) in enumerate(paths)
   _foreach_demonstration(path) do sample, new_game
-   new_game && (waits[] = 0)
+   if new_game
+    waits[] = 0
+    if !isnothing(game_starts) && source >= holdout_from
+     push!(game_starts, length(samples) + 1)
+    end
+   end
    if sample.stage == "actor" && sample.selected == 0
     waits[] += 1
     iszero((waits[] - 1) % wait_stride) || return
@@ -294,7 +304,7 @@ end
 
 function _demonstration_metrics(policy, samples; batch_size::Int=32, scales=nothing)
  total_loss = 0.0
- correct = 0
+ correct = nonwait = correct_nonwait = 0
  for start in 1:batch_size:length(samples)
   indices = start:min(start + batch_size - 1, length(samples))
   batch = _demonstration_batch(samples, indices, scales)
@@ -302,10 +312,18 @@ function _demonstration_metrics(policy, samples; batch_size::Int=32, scales=noth
   for i in eachindex(batch.actions)
    segment = @view scores[batch.candidate_offsets[i]:batch.candidate_offsets[i+1]-1]
    total_loss += Float64(Flux.NNlib.logsumexp(segment) - scores[batch.actions[i]])
-   correct += argmax(segment) + batch.candidate_offsets[i] - 1 == batch.actions[i]
+   hit = argmax(segment) + batch.candidate_offsets[i] - 1 == batch.actions[i]
+   correct += hit
+   # Most match labels are Wait. Report actual order choices and targets
+   # separately so a policy that does nothing cannot look competent.
+   if batch.actions[i] != batch.candidate_offsets[i]
+    nonwait += 1
+    correct_nonwait += hit
+   end
   end
  end
- return (loss=total_loss / length(samples), accuracy=correct / length(samples))
+ return (loss=total_loss / length(samples), accuracy=correct / length(samples),
+         nonwait_count=nonwait, nonwait_accuracy=iszero(nonwait) ? nothing : correct_nonwait / nonwait)
 end
 
 # Full referenced entity type hashes distinguish rare actor capabilities without
@@ -380,9 +398,26 @@ function _demonstration_partition(samples, rng::AbstractRNG, fraction::Float64)
  return samples[training_indices], samples[validation_indices]
 end
 
-# Balance stage exposure, then give actor waits and productive commands equal
-# exposure when both occur. Productive choices retain verb, product and actor
-# type strata before choosing a row.
+# Split before balancing. A decision, its later target selections and nearly
+# identical adjacent Wait frames must all stay on the same side of the split.
+function _game_partition(samples, starts, rng, fraction)
+ n = length(starts)
+ n >= 2 || throw(ArgumentError("whole-game validation requires at least two games"))
+ holdout = sort!(randperm(rng, n)[1:clamp(round(Int, n * fraction), 1, n-1)])
+ training, validation = similar(samples, 0), similar(samples, 0)
+ # Replays already seen by the starting checkpoint are training-only.
+ start = 1
+ for i in holdout
+  append!(training, @view samples[start:starts[i]-1])
+  start = i < n ? starts[i+1] : length(samples)+1
+  append!(validation, @view samples[starts[i]:start-1])
+ end
+ append!(training, @view samples[start:end])
+ return training, validation, holdout
+end
+
+# Balance stage exposure first. Productive choices retain verb, product and
+# actor type strata regardless of the proportion of waits at the actor stage.
 function _demonstration_sampler(samples)
  stages = Set{String}()
  actor_wait = Int[]
@@ -417,12 +452,13 @@ end
  return rand(rng, sampler.groups[stage][verb][product][actor_type])
 end
 
-function _sample_demonstrations(sampler, rng::AbstractRNG, count::Int)::Vector{Int}
+function _sample_demonstrations(sampler, rng::AbstractRNG, count::Int, wait_share::Float64=0.5)::Vector{Int}
  sampled = Vector{Int}(undef, count)
  for index in eachindex(sampled)
   stage = rand(rng, sampler.stage_keys)
   sampled[index] = stage == "actor" && !isempty(sampler.actor_wait) &&
-                   (!haskey(sampler.groups, "actor") || rand(rng, Bool)) ?
+                   (!haskey(sampler.groups, "actor") ||
+                    (wait_share == 0.5 ? rand(rng, Bool) : rand(rng) < wait_share)) ?
                    rand(rng, sampler.actor_wait) : _sample_product_command(sampler, rng, stage)
  end
  return sampled
@@ -431,19 +467,30 @@ end
 function fit_demonstrations!(corpus::DemonstrationSources, source::AbstractString, destination::AbstractString;
  epochs::Int=3, batch_size::Int=32, seed::Integer=DEFAULT_RANDOM_SEED,
  learning_rate::Float32=1.0f-3, final_learning_rate::Float32=learning_rate,
- heldout_fraction::Float64=0.1, normalize_inputs::Bool=false, wait_stride::Int=1)
- epochs > 0 && batch_size > 0 && 0 < heldout_fraction < 1 &&
+ heldout_fraction::Float64=0.1, normalize_inputs::Bool=false, wait_stride::Int=1, wait_share::Float64=0.5,
+ holdout_from::Union{Nothing,Int}=nothing, position_only::Bool=false, update_fraction::Float32=1f0)
+ 0f0 < update_fraction <= 1f0 || throw(ArgumentError("update fraction must be in (0, 1]"))
+ position_only && update_fraction != 1f0 &&
+  throw(ArgumentError("a partial update would restore masked position-only inputs"))
+ epochs > 0 && batch_size > 0 && 0 < heldout_fraction < 1 && 0 <= wait_share <= 1 &&
   isfinite(learning_rate) && 0 < final_learning_rate <= learning_rate &&
   (epochs > 1 || final_learning_rate == learning_rate) || throw(ArgumentError("invalid offline fit options"))
  isfile(source) || throw(ArgumentError("explicit current-schema source checkpoint is required"))
  ispath(destination) && throw(ArgumentError("offline fit output already exists: $destination"))
  source_payload = open(deserialize, source)
- samples = read_demonstrations(corpus; wait_stride)
+ isnothing(holdout_from) || holdout_from > 0 || throw(ArgumentError("holdout_from must be a positive source index"))
+ starts = isnothing(holdout_from) ? nothing : Int[]
+ samples = _read_demonstrations(corpus, wait_stride, starts, holdout_from)
  length(samples) >= 2 || throw(ArgumentError("offline fit requires at least two demonstrations for heldout evaluation"))
  policy = create_policy(; seed)
  restored = _restore_policy_checkpoint!(source_payload, policy, Flux.setup(_ppo_optimizer(), policy))
  rng = MersenneTwister(seed)
- training, validation = _demonstration_partition(samples, rng, heldout_fraction)
+ if !isnothing(starts)
+  training, validation, heldout_games = _game_partition(samples, starts, rng, heldout_fraction)
+ else
+  training, validation = _demonstration_partition(samples, rng, heldout_fraction)
+  heldout_games = nothing
+ end
  sampler = _demonstration_sampler(training)
  before = _demonstration_metrics(policy, validation; batch_size)
  layers = (policy.header_encoder, policy.entity_encoder, policy.candidate_encoder)
@@ -453,6 +500,18 @@ function fit_demonstrations!(corpus::DemonstrationSources, source::AbstractStrin
    layer.weight ./= transpose(scale)
   end
  end
+ if position_only
+  # Seat, clock, total entity count (including neutral roads), lifetime
+  # income/kills/razings and last reward can all predict the teacher's
+  # opening without describing current tactical opportunities. Zero these
+  # inputs during fitting, then fold the mask into the ordinary policy weights.
+  if isnothing(scales)
+   scales = map(layer -> ones(Float32, size(layer.weight, 2)), layers)
+  end
+  for column in (2, 4, 11, (15:22)...)
+   scales[1][column] = 0f0
+  end
+ end
  optimizer = Flux.setup(Flux.Adam(learning_rate), policy)
  history = NamedTuple[]
  # Reduce the size of late updates without restarting Adam's moments.
@@ -460,7 +519,7 @@ function fit_demonstrations!(corpus::DemonstrationSources, source::AbstractStrin
   if epoch > 1 && final_learning_rate != learning_rate
    Flux.adjust!(optimizer, rate)
   end
-  sampled = _sample_demonstrations(sampler, rng, length(training))
+  sampled = _sample_demonstrations(sampler, rng, length(training), wait_share)
   for first_index in 1:batch_size:length(sampled)
    indices = @view sampled[first_index:min(first_index + batch_size - 1, length(sampled))]
    batch = _demonstration_batch(training, indices, scales)
@@ -473,15 +532,27 @@ function fit_demonstrations!(corpus::DemonstrationSources, source::AbstractStrin
   push!(history, (epoch=epoch, learning_rate=rate, train=_demonstration_metrics(policy, training; batch_size, scales),
    heldout=_demonstration_metrics(policy, validation; batch_size, scales)))
  end
- if normalize_inputs
+ if !isnothing(scales)
   for (layer, scale) in zip(layers, scales)
    layer.weight .*= transpose(scale)
   end
+ end
+ # Blend only after folding the input scales back into the weights. Both
+ # endpoints then use the same feature units, including on old openings.
+ output_heldout = last(history).heldout
+ if update_fraction != 1f0
+  for (trained, initial) in zip(_skirmish_arrays(policy), _skirmish_arrays(source_payload.model_state))
+   @. trained = initial + update_fraction * (trained - initial)
+  end
+  output_heldout = _demonstration_metrics(policy, validation; batch_size)
  end
  # Keep the original PPO update count; supervised epochs are reported separately.
  save_policy_checkpoint!(destination, policy, Flux.setup(_ppo_optimizer(), policy),
   restored.update_count; migration_source=hasproperty(source_payload, :migration_source) ?
                                           source_payload.migration_source : nothing)
  return (source_update_count=restored.update_count, train_count=length(training),
-  heldout_count=length(validation), before=before, epochs=history, output=destination)
+  heldout_count=length(validation), heldout_games=heldout_games, position_only=position_only,
+  before=before, epochs=history, update_fraction=update_fraction, output_heldout=output_heldout, output=destination)
 end
+
+include("profiles.jl")

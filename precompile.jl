@@ -3,10 +3,11 @@ using Sockets
 
 # Exercise the application on disposable v5 data, including the real TCP accept,
 # frame decoding, per-player session, response, and terminal paths.
-function warmup_inference_runtime!()
+function warmup_inference_runtime!(mode)
     mktempdir() do directory
         trainer = War1gusAI.create_trainer(
-            checkpoint_path=joinpath(directory, "policy.jls"),
+            mode=mode,
+            checkpoint_path=mode == War1gusAI.MODE_SKIRMISH ? "" : joinpath(directory, "policy.jls"),
             league_path=joinpath(directory, "league"),
             league_snapshot_override=nothing,
             read_only=true,
@@ -76,6 +77,7 @@ function warmup_inference_runtime!()
     return nothing
 end
 
-warmup_inference_runtime!()
+warmup_inference_runtime!(War1gusAI.MODE_INFERENCE)
+warmup_inference_runtime!(War1gusAI.MODE_SKIRMISH)
 
 War1gusAI.warmup_training_runtime!()

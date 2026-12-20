@@ -108,7 +108,7 @@ function audit_catalog(events, race, specs, player=nothing)
 end
 
 """Validate the observed opening, not just the requested map parameters."""
-function match_starting_roster(context, workers, roads)
+function match_starting_roster(context, workers, roads, requested_halls=1)
  players = field(context, "players", [])
  units = field(context, "units", [])
  road_units = [u for u in units if field(u, "ident") == "unit-road"]
@@ -125,11 +125,15 @@ function match_starting_roster(context, workers, roads)
  neutral = [obj(x=field(u, "x"), y=field(u, "y")) for u in road_units
             if field(u, "owner") == 15 && field(u, "active") === true]
  valid = length(forces) == 4 && Set(f["player"] for f in forces) == Set(0:3) &&
-         all(f["observed_halls"] == 1 && f["observed_workers"] == workers &&
-             f["observed_other_units"] == 0 && field(p, "active_units") == workers + 1
+         (requested_halls == 1 || requested_halls == 0 && roads == 0) &&
+         count(u -> endswith(field(u, "ident", ""), "-town-hall"), units) == 4 * requested_halls &&
+         all(f["race"] in ("human", "orc") && f["observed_halls"] == requested_halls &&
+             f["observed_workers"] == workers && f["observed_other_units"] == 0 &&
+             field(p, "active_units") == workers + requested_halls
              for (p, f) in zip(players, forces)) &&
          length(neutral) == length(road_units) == 4 * roads &&
          all(r["x"] isa Int && r["y"] isa Int for r in neutral)
- return obj(; requested_workers_per_force=workers, requested_neutral_roads_per_force=roads,
+ return obj(; requested_workers_per_force=workers, requested_halls_per_force=requested_halls,
+            requested_neutral_roads_per_force=roads,
             forces, observed_neutral_roads=neutral, valid)
 end

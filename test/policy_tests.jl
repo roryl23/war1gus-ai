@@ -206,8 +206,31 @@ function same_optimizer_state(actual, expected)
  )
 end
 
+@testset "first GPU request can train and save without preloading oneAPI" begin
+ mktempdir() do directory
+  checkpoint = joinpath(directory, "cold.jls")
+  trainer = War1gusAI.create_trainer(
+   mode=War1gusAI.MODE_TRAIN, training_device=:oneapi, checkpoint_path=checkpoint,
+   read_only=false, ppo_epochs=1, checkpoint_every=100,
+  )
+  if trainer.training_backend == :oneapi
+   push!(trainer.pending_fragments, only(representative_ppo_fragments(trainer.policy)))
+   lock(trainer.lock) do
+    @test War1gusAI._schedule_pending_update_locked!(trainer; force=true)
+   end
+   War1gusAI.save_checkpoint!(trainer)
+   saved = open(deserialize, checkpoint)
+   @test saved.update_count == 1
+   @test saved.model_state == Flux.state(trainer.policy)
+   @test all_optimizer_arrays_on_cpu(saved.optimizer_state)
+  end
+ end
+end
+
+import oneAPI
+
 @testset "selected training device updates CPU inference and portable checkpoints" begin
- for requested_device in (:cpu, :auto, :amdgpu)
+ for requested_device in (:cpu, :auto, :amdgpu, :oneapi)
   mktempdir() do directory
    checkpoint = joinpath(directory, "device-ppo.jls")
    trainer = War1gusAI.create_trainer(
@@ -216,6 +239,8 @@ end
    )
    if requested_device == :cpu
     @test trainer.training_backend == :cpu
+   elseif requested_device == :oneapi
+    @test trainer.training_backend == (oneAPI.functional() ? :oneapi : :cpu)
    elseif requested_device == :amdgpu
     @test trainer.training_backend in (:cpu, :amdgpu)
     if Base.find_package("AMDGPU") === nothing
@@ -227,19 +252,21 @@ end
      @test trainer.training_backend == :cuda
     end
    end
+   gpu = trainer.training_backend != :cpu
    @test trainer.policy.header_encoder.weight isa Matrix{Float32}
-   @test all_optimizer_arrays_on_cpu(trainer.optimizer_state)
+   @test isnothing(trainer.device_policy) == !gpu
+   @test all_optimizer_arrays_on_cpu(trainer.optimizer_state) == !gpu
    observation = first(representative_ppo_observations())
    before_scores = War1gusAI.candidate_scores(trainer.policy, observation)
    before_value = War1gusAI.value_estimate(trainer.policy, observation)
    before_state = model_state_snapshot(trainer.policy)
-   before_optimizer = deepcopy(trainer.optimizer_state)
+   before_optimizer = gpu ? Flux.cpu_device()(trainer.optimizer_state) : deepcopy(trainer.optimizer_state)
    fragments = representative_ppo_fragments(trainer.policy)
-   if requested_device != :cpu && trainer.training_backend != :cpu
+   if gpu
     steps, targets, advantages = War1gusAI.trajectory_targets_and_advantages(trainer, fragments)
     packed = War1gusAI._pack_ppo_batch(steps, targets, advantages)
     gpu_batch = War1gusAI._ppo_batch_on_device(packed, trainer.training_device)
-    gpu_policy = trainer.training_device(deepcopy(trainer.policy))
+    gpu_policy = trainer.device_policy
     @test !(gpu_batch.headers isa Matrix)
     @test !(gpu_policy.header_encoder.weight isa Matrix)
     gpu_result = Flux.withgradient(gpu_policy) do policy
@@ -328,8 +355,8 @@ end
    @test War1gusAI.candidate_scores(trainer.policy, observation) != before_scores
    @test War1gusAI.value_estimate(trainer.policy, observation) != before_value
    @test trainer.policy.header_encoder.weight isa Matrix{Float32}
-   @test all_optimizer_arrays_on_cpu(trainer.optimizer_state)
-   @test !same_optimizer_state(trainer.optimizer_state, before_optimizer)
+   trained_optimizer = gpu ? Flux.cpu_device()(trainer.optimizer_state) : trainer.optimizer_state
+   @test !same_optimizer_state(trained_optimizer, before_optimizer)
    trained_scores = War1gusAI.candidate_scores(trainer.policy, observation)
    @test War1gusAI.select_action(trainer.policy, observation) == argmax(trained_scores) - 1
 
@@ -337,24 +364,74 @@ end
    @test payload.update_count == 1
    @test payload.model_state == Flux.state(trainer.policy)
    @test all_optimizer_arrays_on_cpu(payload.optimizer_state)
-   @test same_optimizer_state(payload.optimizer_state, trainer.optimizer_state)
+   @test same_optimizer_state(payload.optimizer_state, trained_optimizer)
    restored = War1gusAI.create_trainer(
     mode=War1gusAI.MODE_TRAIN, checkpoint_path=checkpoint, seed=43, read_only=false,
     batch_size=4, ppo_epochs=1, checkpoint_every=1, training_device=:cpu,
    )
    @test restored.update_count == 1
    @test Flux.state(restored.policy) == Flux.state(trainer.policy)
-   @test same_optimizer_state(restored.optimizer_state, trainer.optimizer_state)
+   @test same_optimizer_state(restored.optimizer_state, trained_optimizer)
    @test War1gusAI.candidate_scores(restored.policy, observation) == trained_scores
    @test War1gusAI.select_action(restored.policy, observation) ==
          War1gusAI.select_action(trainer.policy, observation)
    inference_checkpoint = War1gusAI.create_trainer(
     mode=War1gusAI.MODE_INFERENCE, checkpoint_path=checkpoint, seed=43,
-    training_device=:cuda,
+    training_device=requested_device,
    )
    @test inference_checkpoint.training_backend == :cpu
    @test Flux.state(inference_checkpoint.policy) == Flux.state(trainer.policy)
    @test War1gusAI.candidate_scores(inference_checkpoint.policy, observation) == trained_scores
+   if gpu
+    # Resume on the GPU and cross an update with no persistence, then a
+    # league-only save. Neither should replace the live parameter or Adam buffers.
+    league = War1gusAI.create_trainer(
+     mode=War1gusAI.MODE_LEAGUE, checkpoint_path=checkpoint, training_device=trainer.training_backend,
+     seed=43, read_only=false, ppo_epochs=2, checkpoint_every=4, league_snapshot_every=3,
+     league_path=joinpath(directory, "league"), league_snapshot_override=nothing,
+    )
+    @test Flux.state(Flux.cpu_device()(league.device_policy)) == payload.model_state
+    @test same_optimizer_state(Flux.cpu_device()(league.optimizer_state), payload.optimizer_state)
+    initial = open(deserialize, only(league.league_snapshots))
+    @test same_optimizer_state(initial.optimizer_state, payload.optimizer_state)
+    buffers = Flux.trainables((league.device_policy, league.optimizer_state))
+    @test length(buffers) > length(Flux.trainables(league.device_policy))
+    @test all(buffer -> !(buffer isa Array), buffers)
+    for generation in 2:3
+     previous = league.policy
+     previous_state = model_state_snapshot(previous)
+     push!(league.pending_fragments, only(representative_ppo_fragments(previous)))
+     @test isfinite(War1gusAI.flush_trajectories!(league))
+     @test league.update_count == generation
+     @test Flux.state(previous) == previous_state
+     @test Flux.state(league.policy) != previous_state
+     @test Flux.state(league.policy) == Flux.state(Flux.cpu_device()(league.device_policy))
+     @test all(map(===, buffers, Flux.trainables((league.device_policy, league.optimizer_state))))
+    end
+    @test open(deserialize, checkpoint).update_count == 1
+    snapshot = open(deserialize, last(league.league_snapshots))
+    @test snapshot.update_count == 3
+    @test snapshot.model_state == Flux.state(league.policy)
+    @test same_optimizer_state(snapshot.optimizer_state, Flux.cpu_device()(league.optimizer_state))
+    @test !same_optimizer_state(snapshot.optimizer_state, initial.optimizer_state)
+    War1gusAI.save_checkpoint!(league)
+    saved = open(deserialize, checkpoint)
+    @test saved.update_count == snapshot.update_count
+    @test saved.model_state == snapshot.model_state
+    @test same_optimizer_state(saved.optimizer_state, snapshot.optimizer_state)
+    # The manual save may race the worker's own checkpoint. Both must
+    # persist the same generation without waiting on each other's locks.
+    push!(league.pending_fragments, only(representative_ppo_fragments(league.policy)))
+    lock(league.lock) do
+     @test War1gusAI._schedule_pending_update_locked!(league; force=true)
+    end
+    War1gusAI.save_checkpoint!(league)
+    War1gusAI.flush_trajectories!(league)
+    concurrent = open(deserialize, checkpoint)
+    @test concurrent.update_count == 4
+    @test concurrent.model_state == Flux.state(league.policy)
+    @test same_optimizer_state(concurrent.optimizer_state, Flux.cpu_device()(league.optimizer_state))
+   end
    restored_before = model_state_snapshot(restored.policy)
    push!(restored.pending_fragments, only(representative_ppo_fragments(restored.policy)))
    @test isfinite(War1gusAI.flush_trajectories!(restored))
@@ -975,7 +1052,7 @@ end
   @test istaskdone(task::Task)
   @test trainer.update_count == 1
   @test trainer.policy !== actor_policy
-  @test trainer.optimizer_state !== actor_optimizer
+  @test (trainer.optimizer_state === actor_optimizer) == (trainer.training_backend != :cpu)
   @test War1gusAI.process_terminal!(trainer, partial, UInt32(2), Int32(7), partial_terminal)
   @test isempty(partial.fragment)
   @test isnothing(partial.fragment_generation)
@@ -1017,6 +1094,8 @@ end
    @test_throws ArgumentError War1gusAI.flush_trajectories!(trainer)
    @test istaskdone(task::Task)
    @test !isnothing(trainer.worker_failure)
+   @test_throws ArgumentError War1gusAI.save_checkpoint!(trainer)
+   @test !isfile(trainer.checkpoint_path)
    @test_throws ArgumentError War1gusAI.process_step!(
     trainer, War1gusAI.ClientSession(), UInt32(0), Int32(0), live,
    )
@@ -1412,18 +1491,18 @@ end
  end
 end
 
-@testset "v8 checkpoints and explicit v7/v6/v5/v4 migrations" begin
+@testset "v10 checkpoints and explicit v4 through v9 migrations" begin
  mktempdir() do directory
   path = joinpath(directory, "trajectory.jls")
   trainer = War1gusAI.create_trainer(mode=War1gusAI.MODE_TRAIN, checkpoint_path=path, seed=41)
   War1gusAI.save_checkpoint!(trainer)
   payload = open(deserialize, path)
-  @test (payload.version, payload.protocol_version, payload.policy_version) == (8, 5, 6)
+  @test (payload.version, payload.protocol_version, payload.policy_version) == (10, 5, 8)
   @test (payload.header_words, payload.entity_words, payload.candidate_words) == (22, 19, 13)
-  @test (payload.header_features, payload.entity_features, payload.candidate_features) == (38, 64, 131)
-  for incompatible in ((version=7,), (protocol_version=4,), (header_features=22,), (entity_words=14,),
-   (entity_features=52,), (catalog_version=9,), (policy_version=5,),
-   (candidate_words=12,), (candidate_features=115,))
+  @test (payload.header_features, payload.entity_features, payload.candidate_features) == (38, 64, 136)
+  for incompatible in ((version=8,), (protocol_version=4,), (header_features=22,), (entity_words=14,),
+   (entity_features=52,), (catalog_version=9,), (policy_version=6,),
+   (candidate_words=12,), (candidate_features=131,))
    open(path, "w") do io
     serialize(io, merge(payload, incompatible))
    end
@@ -1448,6 +1527,44 @@ end
    return optimizer
   end
   old_policy = War1gusAI.create_policy(seed=41)
+  v9 = War1gusAI.AiPolicy(old_policy.header_encoder, old_policy.entity_encoder,
+   Flux.Dense(old_policy.candidate_encoder.weight[:, 1:135], true, tanh),
+   old_policy.score_head, old_policy.value_head)
+  opt9 = warmed_legacy_optimizer!(v9)
+  p9 = merge(payload, (version=9, policy_version=7, candidate_features=135,
+                       model_state=Flux.state(v9), optimizer_state=opt9))
+  src9, dst9 = joinpath(directory, "v9.jls"), joinpath(directory, "from-v9.jls")
+  for bad in (merge(p9, (candidate_features=136,)), merge(p9, (policy_version=8,)))
+   serialize(src9, bad)
+   @test_throws ArgumentError War1gusAI.migrate_checkpoint!(src9, dst9)
+   @test !ispath(dst9)
+  end
+  serialize(src9, p9)
+  @test_throws ArgumentError War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE, checkpoint_path=src9)
+  @test War1gusAI.migrate_checkpoint!(src9, dst9).inference_parity
+  migrated9 = deserialize(dst9).model_state
+  @test migrated9.candidate_encoder.weight[:, 1:135] == v9.candidate_encoder.weight
+  @test all(iszero, migrated9.candidate_encoder.weight[:, War1gusAI.RESERVE_COLUMN])
+  @test migrated9.score_head == p9.model_state.score_head
+  v8 = War1gusAI.AiPolicy(old_policy.header_encoder, old_policy.entity_encoder,
+   Flux.Dense(old_policy.candidate_encoder.weight[:, 1:131], true, tanh),
+   old_policy.score_head, old_policy.value_head)
+  opt8 = warmed_legacy_optimizer!(v8)
+  p8 = merge(payload, (version=8, policy_version=6, candidate_features=131,
+                       model_state=Flux.state(v8), optimizer_state=opt8))
+  src8, dst8 = joinpath(directory, "v8.jls"), joinpath(directory, "from-v8.jls")
+  for bad in (merge(p8, (candidate_features=135,)), merge(p8, (header_features=22,)),
+              Base.structdiff(p8, (header_features=38,)), merge(p8, (policy_version=7,)))
+   serialize(src8, bad)
+   @test_throws ArgumentError War1gusAI.migrate_checkpoint!(src8, dst8)
+   @test !ispath(dst8)
+  end
+  serialize(src8, p8)
+  @test War1gusAI.migrate_checkpoint!(src8, dst8).inference_parity
+  migrated8 = deserialize(dst8).model_state
+  @test migrated8.header_encoder == p8.model_state.header_encoder
+  @test migrated8.candidate_encoder.weight[:, 1:131] == v8.candidate_encoder.weight
+  @test all(iszero, migrated8.candidate_encoder.weight[:, 132:end])
   old_header = Flux.Dense(old_policy.header_encoder.weight[:, 1:22], true, tanh)
   legacy_v7 = War1gusAI.AiPolicy(old_header, old_policy.entity_encoder,
    Flux.Dense(old_policy.candidate_encoder.weight[:, 1:115], true, tanh),
@@ -1555,7 +1672,7 @@ end
   @test read(source_v6) == source_bytes
   @test_throws ArgumentError War1gusAI.migrate_v6_checkpoint!(source_v6, destination)
   migrated = open(deserialize, destination)
-  @test (migrated.version, migrated.protocol_version, migrated.policy_version) == (8, 5, 6)
+  @test (migrated.version, migrated.protocol_version, migrated.policy_version) == (10, 5, 8)
   @test migrated.migration_source.source == abspath(source_v6)
   @test migrated.migration_source.previous_migration_source == old_payload.migration_source
   @test !migrated.migration_source.inference_parity
@@ -1724,8 +1841,8 @@ end
  @test War1gusAI.encode_header(near)[36] == 1f0
  inputs = hcat((War1gusAI.encode_candidate(c, obs) for c in obs.candidates)...)
  @test all(iszero, inputs[116:end, 1])
- @test inputs[116:end, 2] ≈ Float32[1,0,0,0, 0,1,0,0,1,1/2, 6/24,8/24,8/24,1/9, 0,0]
- @test inputs[126:end, 3] ≈ Float32[2/24,0,2/24,1/3,-200/500,300/500]
+ @test inputs[116:131, 2] ≈ Float32[1,0,0,0, 0,1,0,0,1,1/2, 6/24,8/24,8/24,1/9, 0,0]
+ @test inputs[126:131, 3] ≈ Float32[2/24,0,2/24,1/3,-200/500,300/500]
  @test inputs[126:129, 4] == inputs[126:129, 5] ≈ Float32[2/24,20/24,20/24,1/21]
  step = War1gusAI.TrajectoryStep(obs, 1, 0f0, 0f0, 0f0, false, UInt32(0))
  batch = War1gusAI._pack_ppo_batch([step], Float32[0], Float32[1])
@@ -1738,12 +1855,170 @@ end
  @test value ≈ War1gusAI.value_estimate(policy, obs) atol=3f-5
 end
 
+@testset "Construction distinguishes a foundation from a ready building" begin
+ worker = v5_entity(role=1, relation=0)
+ hall = v5_entity(slot=2, role=2, relation=0)
+ road = v5_entity(slot=3, role=14, relation=2)
+ for race in ("human", "orc"), (kind, role) in (("farm", 3), ("barracks", 4))
+  building = v5_entity(slot=4, role=role, relation=0)
+  function features(count, ready)
+   chosen = v5_candidate(kind=14, actor=1, verb=19, ready=ready,
+                         auxiliary=War1gusAI._action_hash("build-at:unit-$race-$kind"))
+   entities = [worker, hall, road]
+   if count > 0
+    building[11] = (ready == 1 ? 1 : 13) << 4
+    push!(entities, building)
+   end
+   obs = War1gusAI.parse_state(v5_state(; entities, candidates=[v5_candidate(), chosen]))
+   return War1gusAI.encode_candidate(obs.candidates[2], obs)[134]
+  end
+  @test features(0, 0) == 0
+  @test features(1, 0) == 1
+  @test features(1, 1) == 0
+ end
+end
+
+@testset "Economy features belong to the local producer and offered decision" begin
+ hall = v5_entity(slot=1, role=2, relation=0, x=12)
+ remote = v5_entity(slot=2, role=2, relation=0, x=66)
+ road = v5_entity(slot=3, role=14, relation=2, x=14)
+ miner = v5_entity(slot=4, role=1, relation=0, resource=1)
+ miner[11] = 20 << 4
+ worker = v5_entity(slot=5, role=1, relation=0)
+ build, train = 1 << 18, 1 << 22
+ choices = [v5_candidate(), v5_candidate(kind=13, actor=1, actor_mask=build),
+            v5_candidate(kind=13, actor=2, actor_mask=build | train),
+            v5_candidate(kind=13, actor=2, actor_mask=train),
+            v5_candidate(kind=14, actor=5, verb=15), v5_candidate(kind=14, actor=5, verb=11),
+            v5_candidate(kind=13, actor=1, actor_mask=build | train)]
+ entities = [hall, remote, road, miner, worker, v5_entity(slot=6, role=14, relation=2, x=17)]
+ obs = War1gusAI.parse_state(v5_state(; entities, candidates=choices))
+ inputs = hcat((War1gusAI.encode_candidate(c, obs) for c in obs.candidates)...)
+ econ = inputs[War1gusAI.ECONOMY_COLUMNS, :]
+ @test all(iszero, econ[:, [1,4,5,7]])
+ @test econ[:,2] == Float32[0,1/16,0,0]
+ @test econ[:,3] == Float32[1,0,0,0]
+ @test econ[:,6] == Float32[0,0,0,1]
+ miner[11] = 0
+ opening = War1gusAI.parse_state(v5_state(; entities, candidates=choices))
+ @test iszero(War1gusAI.encode_candidate(opening.candidates[3], opening)[132])
+ step = War1gusAI.TrajectoryStep(obs, 2, 0f0, 0f0, 0f0, false, UInt32(0))
+ batch = War1gusAI._pack_ppo_batch([step], Float32[0], Float32[1])
+ policy = War1gusAI.create_policy(seed=11)
+ scores = War1gusAI.candidate_scores(policy, obs)
+ @test War1gusAI._inference_scores!(War1gusAI.InferenceWorkspace(), policy, obs) ≈ scores atol=3f-5
+ @test War1gusAI._packed_forward(policy, batch; actor_only=true) ≈ scores atol=3f-5
+end
+
+@testset "Pressure fit preserves first roads and learns from unambiguous waits" begin
+ mktempdir() do root
+  hall = v5_entity(slot=1, role=2, relation=0)
+  hall[11] = 0x1a # idle nonattacking building
+  roads = [v5_entity(slot=i+1, role=14, relation=2, x=20+i) for i in 1:3]
+  function menu(n, mask)
+   v5_state(entities=[hall, roads[1:n]...], candidates=[v5_candidate(), v5_candidate(kind=13, actor=1, actor_mask=mask)])
+  end
+  build, train, hold, cancel = 1 << 18, 1 << 22, 1 << 1, 1 << 6
+  policy = War1gusAI.create_policy(seed=478)
+  original = deepcopy(policy)
+  function replay(name, state)
+   path = joinpath(root, name * ".jsonl")
+   write(path, War1gusAI._event_line("war1gus-ai.demonstration", 0.0, (; state, selected=0)))
+   return path
+  end
+  single = replay("hold", menu(0, hold))
+  job = replay("job", menu(0, cancel))
+  fit(state) = War1gusAI._pressure_directions(policy, [replay("roads", state), single, job])
+  @test_throws ArgumentError fit(menu(1, build))
+  @test_throws ArgumentError fit(menu(3, build | train))
+  crowded = menu(3, build)
+  learned = fit(crowded)
+  @test learned.offers == (roads=1, holds=1, cancellations=1)
+  function backout(mask)
+   obs = War1gusAI.parse_state(menu(0, mask))
+   War1gusAI._backout_menu(obs, obs.candidates[2]; buildings=true)
+  end
+  @test isnothing(backout(hold | train))
+  @test isnothing(backout(hold | cancel))
+  columns = War1gusAI._input_weights(policy, War1gusAI._PRESSURE_COLUMNS)
+  for (column, direction) in zip(columns, (learned.road, learned.hold, ntuple(_ -> learned.cancel, 4)...))
+   column .+= Float32.(0.01 .* direction)
+  end
+  scores = War1gusAI.candidate_scores
+  for state in (crowded, backout(hold), backout(cancel))
+   @test scores(policy, state)[2] < scores(original, state)[2]
+  end
+  for state in (menu(0, build), menu(1, build), menu(3, build | train))
+   @test scores(policy, state) == scores(original, state)
+  end
+  hall[11] |= 1 # attacking building, not an inferred hold rejection
+  @test isnothing(backout(hold))
+ end
+end
+
+@testset "Missed deployments change actor preference, not commands or targets" begin
+ mktempdir() do root
+  W = War1gusAI
+  policy = W.create_policy(seed=182)
+  for a in Flux.trainables(policy)
+   fill!(a, 0f0)
+  end
+  # The incumbent prefers Wait to a soldier; a second, stronger soldier
+  # already outranks Wait. Neither tie-breaking nor slot numbers are labels.
+  policy.candidate_encoder.weight[1, W._ATTACK_OFFER_COLUMN] = -0.2f0
+  policy.candidate_encoder.weight[1, 2] = 1f0
+  policy.score_head.layers[1].weight[1, W.EMBED_DIM+1] = 1f0
+  policy.score_head.layers[2].weight[1, 1] = 1f0
+  soldier = v5_entity(relation=0, role=8)
+  soldier[11] = 0x19
+  ally = copy(soldier)
+  ally[1] = 2
+  reserve = copy(soldier)
+  reserve[1] = 3
+  enemy = v5_entity(slot=4, relation=1, role=2)
+  wait = v5_candidate()
+  offer = v5_candidate(kind=13, actor=1, actor_mask=1 << 12)
+  state(choices...) = v5_state(entities=[soldier, ally, reserve, enemy], candidates=[wait, choices...])
+  choice = state(offer)
+  pair = v5_state(entities=[soldier, ally], candidates=[wait, offer])
+  another = state(offer, v5_candidate(kind=13, actor=2, auxiliary=50000, actor_mask=1 << 12))
+  action = state(v5_candidate(kind=14, actor=1, verb=13))
+  target = state(v5_candidate(kind=15, actor=1, target=4, verb=13))
+  other = state(v5_candidate(kind=13, actor=1, actor_mask=1 << 7))
+  line(state, verb="attack") = W._event_line("war1gus-ai.demonstration", 0.0, (; state, selected=1, command=(; verb)))
+  replay = joinpath(root, "decisions.jsonl")
+  soldier[11] = 0x61 # already attacking
+  third_idle = copy(ally)
+  third_idle[1] = 5
+  moving = v5_state(entities=[soldier, ally, reserve, enemy, third_idle], candidates=[wait, offer])
+  open(replay, "w") do io
+   for record in (line(moving), line(pair), line(another), line(choice, "move"), line(action), line(target))
+    println(io, record)
+   end
+  end
+  @test_throws ArgumentError W._deployment_direction(policy, [replay])
+  open(io -> println(io, line(choice)), replay, "a")
+  source = joinpath(root, "source.jls")
+  W.save_policy_checkpoint!(source, policy, Flux.setup(W._ppo_optimizer(), policy), 0)
+  fit = W.combat_candidates(source, [replay], root, (0, 1, 2); deploy=true)
+  @test fit.offers == (attacks=2, missed=1)
+  @test fit.files[1] == source
+  updated = W.create_policy()
+  W._load_skirmish_checkpoint!(updated, fit.files[2])
+  @test W.select_action(policy, choice) == 0
+  @test W.select_action(updated, choice) == 1
+  for menu in (action, target, other, pair, moving)
+   @test W.candidate_scores(updated, menu) == W.candidate_scores(policy, menu)
+  end
+ end
+end
+
 @testset "semantic candidate features preserve packed CPU gradients" begin
  base = v5_candidate(kind=14, auxiliary=0x80010001, verb=23, gold=400, wood=200, ready=2)
  alternate = v5_candidate(kind=14, auxiliary=0x00010001, verb=24, gold=800, wood=100, ready=2)
  first_features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(base)))
  other_features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(alternate)))
- @test length(first_features) == length(other_features) == War1gusAI.CANDIDATE_FEATURE_COUNT == 131
+ @test length(first_features) == length(other_features) == War1gusAI.CANDIDATE_FEATURE_COUNT == 136
  @test first_features[6:9] ≈ Float32[23/32, 400/20_000, 200/20_000, 2/32] atol = 1f-7
  @test first_features[10] == 0
  @test first_features[11+14] == 1
@@ -1791,7 +2066,7 @@ end
  @test War1gusAI._inference_forward!(War1gusAI.InferenceWorkspace(), policy, observation)[1] ≈ score atol = 2f-5
  step = War1gusAI.TrajectoryStep(observation, 1, 0f0, 0f0, 0f0, false, UInt32(0))
  batch = War1gusAI._pack_ppo_batch([step], Float32[0], Float32[1])
- @test size(batch.candidates) == (131, 3)
+ @test size(batch.candidates) == (136, 3)
  packed = Flux.withgradient(policy) do trained
   War1gusAI._supervised_loss(trained, batch)
  end
@@ -1891,6 +2166,10 @@ end
  @test 8400 < length(actor_draws) < 9600
  @test 0.47 < count(index -> both_stages[index].selected == 0, actor_draws) /
               length(actor_draws) < 0.53
+ active = War1gusAI._sample_demonstrations(stage_sampler, MersenneTwister(712), 18000, 0.125)
+ active_actors = [i for i in active if both_stages[i].stage == "actor"]
+ @test 8400 < length(active_actors) < 9600
+ @test 0.10 < count(i -> both_stages[i].selected == 0, active_actors) / length(active_actors) < 0.15
  @test all(verb -> 0.30 < count(index -> both_stages[index].command_verb == verb, action_draws) /
                           length(action_draws) < 0.37,
   ("build-at", "resource", "resource-location"))
@@ -1976,7 +2255,7 @@ include("packed_replay_tests.jl")
   old_source = joinpath(directory, "legacy.jls")
   open(old_source, "w") do io
    serialize(io, Base.structdiff(legacy_payload,
-    (header_features=38, entity_features=64, candidate_features=131, migration_source=nothing)))
+    (header_features=38, entity_features=64, candidate_features=136, migration_source=nothing)))
   end
   War1gusAI.migrate_v4_checkpoint!(old_source, source)
   source_bytes = read(source)
@@ -1985,6 +2264,10 @@ include("packed_replay_tests.jl")
   ])
   observation = War1gusAI.parse_state(state)
   @test War1gusAI.select_action(initial, observation) == 0
+  waiting = (observation=observation, selected=0)
+  split = War1gusAI._demonstration_metrics(initial, [waiting, waiting, merge(waiting, (selected=1,))]; batch_size=2)
+  @test split.accuracy == 2/3 && split.nonwait_count == 1 && split.nonwait_accuracy == 0
+  @test isnothing(War1gusAI._demonstration_metrics(initial, [waiting]).nonwait_accuracy)
   open(corpus, "w") do io
    println(io, War1gusAI._event_line("unrelated", 0.0, (;)))
    for _ in 1:24
@@ -2004,6 +2287,8 @@ include("packed_replay_tests.jl")
   @test reordered_record.command_verb == "train"
   @test occursin("unit-footman", reordered_record.command_identity)
   @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, old_source, output)
+  @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, source, output; wait_share=-0.1)
+  @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, source, output; wait_share=1.1)
   @test !ispath(output)
   @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, source, output;
    epochs=1, learning_rate=0.01f0, final_learning_rate=0.001f0)
@@ -2030,6 +2315,42 @@ include("packed_replay_tests.jl")
         last(refinement.epochs).heldout.loss atol=1f-5
   @test read(output) == output_bytes
   @test open(deserialize, refined).migration_source.version == 4
+  # A partial refinement must interpolate in the original input units, not
+  # the optimizer's normalized coordinates, and report the policy we save.
+  blended = joinpath(directory, "blended.jls")
+  for fraction in (0f0, 1.1f0, NaN32)
+   @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, output, blended; update_fraction=fraction)
+  end
+  @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, output, blended;
+   position_only=true, update_fraction=0.5f0)
+  partial = War1gusAI.fit_demonstrations!(corpus, output, blended;
+   epochs=1, batch_size=4, seed=53, learning_rate=0.001f0, normalize_inputs=true, update_fraction=0.5f0)
+  original = open(deserialize, output).model_state
+  mixed = War1gusAI._new_skirmish_policy()
+  @test War1gusAI._load_skirmish_checkpoint!(mixed, blended) == 37
+  arrays = War1gusAI._skirmish_arrays
+  for (a, b, actual) in zip(arrays(original), arrays(fitted), arrays(mixed))
+   @test actual == a .+ 0.5f0 .* (b .- a)
+  end
+  @test War1gusAI._demonstration_metrics(mixed, War1gusAI.read_demonstrations(corpus)).loss ≈
+        partial.output_heldout.loss atol=1f-5
+  @test read(output) == output_bytes
+  invariant = joinpath(directory, "position.jls")
+  @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, output, invariant; holdout_from=1)
+  late_state = copy(state)
+  late_state[2] = 3
+  late_state[4] = 26000
+  late_state[15:19] .= [45000, 25000, 36, 12, 80]
+  late = War1gusAI.parse_state(late_state)
+  second = joinpath(directory, "late.jsonl")
+  write(second, War1gusAI._event_line("war1gus-ai.demonstration", 0.0,
+        (state=late_state, selected=1, command=(actor=1, verb="train", argument="unit-footman"))))
+  result = War1gusAI.fit_demonstrations!([corpus, second], output, invariant;
+    epochs=1, batch_size=4, normalize_inputs=true, position_only=true, holdout_from=1)
+  War1gusAI.load_policy_checkpoint!(invariant, fitted, Flux.setup(War1gusAI._ppo_optimizer(), fitted))
+  @test first(War1gusAI._policy_forward(fitted, observation)) == first(War1gusAI._policy_forward(fitted, late))
+  @test War1gusAI.select_action(fitted, late) == 1
+  @test result.heldout_count == (only(result.heldout_games) == 1 ? 24 : 1)
   plain_source = joinpath(directory, "current-v5.jls")
   plain_output = joinpath(directory, "current-v5-fitted.jls")
   War1gusAI.save_policy_checkpoint!(plain_source, initial, Flux.setup(War1gusAI._ppo_optimizer(), initial), 37)

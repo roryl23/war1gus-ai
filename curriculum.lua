@@ -751,8 +751,11 @@ local function matchAttack(player, frontliners)
             local threat = d <= 8 and not worker and GetUnitTypeData(ident, 'CanAttack')
             local production = ident == 'unit-orc-barracks' or ident == 'unit-human-barracks' or
                ident == 'unit-orc-town-hall' or ident == 'unit-human-town-hall'
-            local rank = threat and 1 or production and 2 or
-               GetUnitTypeData(ident, 'Building') and 3 or 4
+            -- Finish dismantling this base before crossing the map for
+            -- another hall. Survivors can otherwise start rebuilding.
+            local rank = threat and 1 or d <= 8 and production and 2 or
+               d <= 8 and worker and 3 or production and 4 or worker and 5 or
+               GetUnitTypeData(ident, 'Building') and 6 or 7
             if not best or rank < priority or rank == priority and d < distance then
                local offer = command(actor, 'attack', target)
                if available(player, offer) then best, priority, distance = offer, rank, d end
@@ -765,10 +768,10 @@ end
 
 local function matchProposal(config, workers, hall, commitments, freeGold, freeWood)
    local player, race = config.player, config.race
-   if ready(player, hall) == 0 then return end
+   local front = race == 'human' and 'unit-footman' or 'unit-grunt'
+   if ready(player, hall) == 0 then return matchAttack(player, units(player, front)) end
    local farm = 'unit-' .. race .. '-farm'
    local barracks = 'unit-' .. race .. '-barracks'
-   local front = race == 'human' and 'unit-footman' or 'unit-grunt'
    local goldHarvest, woodHarvest, harvesting = 0, 0, 0
    local idle, builders = {}, {}
    local building = #commitments > 0
@@ -827,11 +830,11 @@ local function matchProposal(config, workers, hall, commitments, freeGold, freeW
 
    local halls, producers = units(player, hall), units(player, barracks)
    local space = GetPlayerData(player, 'Supply') - GetPlayerData(player, 'Demand')
-   local trainingFront = false
+   local trainingFront = 0
    for _, producer in ipairs(producers) do
       if variable(producer, 'CurrentAction') == 10 then
          space = space - 1
-         if GetUnitVariable(producer, 'CurrentOrderArgument') == front then trainingFront = true end
+         if GetUnitVariable(producer, 'CurrentOrderArgument') == front then trainingFront = trainingFront + 1 end
       end
    end
    for _, producer in ipairs(halls) do
@@ -904,11 +907,14 @@ local function matchProposal(config, workers, hall, commitments, freeGold, freeW
       blockedBuilding = blocked
    end
    local frontliners = units(player, front)
-   -- Expand only a working line with an established army, income and
-   -- enough uncommitted resources to refill both producers immediately.
-   local expand = not blockedBuilding and readyBarracks == 1 and trainingFront and #frontliners >= 2 and
-      goldHarvest >= 3 and woodHarvest >= 1 and #workers >= 5 and
-      space >= 2 and affordable(barracks, 2)
+   -- Heavy losses need reinforcements too: do not wait for two soldiers to
+   -- survive together if every line is busy and a full replacement wave is
+   -- already paid for. Reserve room and money for the new line as well.
+   local nextLines = readyBarracks + 1
+   local expand = not blockedBuilding and readyBarracks >= 1 and readyBarracks < 3 and
+      trainingFront == readyBarracks and goldHarvest >= 3 and woodHarvest >= 1 and #workers >= 5 and
+      space >= nextLines and affordable(barracks, nextLines) and
+      (#frontliners >= nextLines or affordable(barracks, 2 * nextLines))
    if readyBarracks == 0 or expand then
       local offer, blocked = build(barracks)
       if offer then return offer end
@@ -927,7 +933,7 @@ local function matchProposal(config, workers, hall, commitments, freeGold, freeW
          end
       end
    end
-   if #workers >= 5 and #workers < 7 and space > 2 and trainingFront and #frontliners > 0 then
+   if #workers >= 5 and #workers < 7 and space > 2 and trainingFront > 0 and #frontliners > 0 then
       local offer = train(halls, config.worker, readyBarracks)
       if offer then return offer end
    end
@@ -964,6 +970,10 @@ local function suggest(config, pending)
          end
       end
       -- A partly constructed first hall is not a functioning deposit either.
+      -- Losing the last hall must not turn all surviving troops into Wait labels.
+      if config.scenario == 'match' then
+         return matchAttack(player, units(player, race == 'human' and 'unit-footman' or 'unit-grunt'))
+      end
       return
    end
    -- Cargo already collected by this worker is a stronger immediate
@@ -1233,7 +1243,7 @@ local function installPreparation(config)
    assert(trainer and researcher and builder, 'missing native preparation actors')
    local publications = {}
    local foundation, buildX, buildY, constructionStartedCycle
-   local server = stratagus.gameData.War1gusAiServer
+   local server = GetWar1gusAiServer()
    assert(server == nil, 'preparation must not start a model server')
    local initialGold, initialWood = resource(player, 'gold'), resource(player, 'wood')
    event('curriculum_preparation_start', {cycle = GameCycle, player = player,
@@ -1314,7 +1324,7 @@ local function installPreparation(config)
             publications.train or 0, publications['build-at'] or 0) + 8 then
          assert(state.gold < initialGold and state.wood <= initialWood,
             'native preparation did not pay for the jobs')
-         assert(stratagus.gameData.War1gusAiServer == nil,
+         assert(GetWar1gusAiServer() == nil,
             'preparation unexpectedly started a model server')
          assert(SaveGame(config.saveName) == 0, 'native prepared save failed')
          state.live_server = false
@@ -1383,7 +1393,7 @@ local function installControlPreparation(config)
    local focus, player = config.control, config.player
    assert(config.mode == 'collect' and config.saveName)
    assert(AiSetExecutionDiagnostics(true), 'native diagnostics required')
-   assert(stratagus.gameData.War1gusAiServer == nil, 'preparation started model server')
+   assert(GetWar1gusAiServer() == nil, 'preparation started model server')
    local caster = focus.caster and units(player, focus.caster)[1]
    local actor = not caster and units(player, focus.unit)[1] or nil
    local casterMana = caster and variable(caster, 'Mana') or -1

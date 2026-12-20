@@ -65,13 +65,27 @@ function match_progress(result, seat)
     units = Dict{Int,Any}(u["slot"] => u for u in result["initial_context"]["units"] if haskey(u, "slot"))
     latest = Dict{Int,eltype(result["events"])}()
     attacking = Dict{Int,Int}()
-    gold = wood = workers = farms = barracks = military = damage = 0
+    gold = wood = workers = farms = barracks = military = damage = orders = 0
+    road_orders = cancellations = repeated_holds = 0
+    cooldown = field(result["model_identity"], "cooldown", 0)
+    last_order = nothing
+    minimum_gap = nothing
     mined = logged = trained = built_farm = built_barracks = recruited = false
     first_worker_cycle = nothing
     for e in result["events"]
         e === terminal && break
         kind, actor = e["type"], field(e, "actor")
         if kind == "war1gus-ai.publish" && e["player"] == seat && e["published"] === true
+            if !isnothing(last_order)
+                gap = e["cycle"] - last_order
+                require_option(gap >= cooldown, "published orders exceeded the requested difficulty cadence")
+                minimum_gap = isnothing(minimum_gap) ? gap : min(minimum_gap, gap)
+            end
+            last_order = e["cycle"]
+            orders += 1
+            road_orders += e["verb"] == "build-at" && field(e, "argument_type") == "unit-road"
+            cancellations += startswith(e["verb"], "cancel-")
+            repeated_holds += e["verb"] == "stand-ground" && field(get(latest, actor, nothing), "verb") == "stand-ground"
             latest[actor] = e
             delete!(attacking, actor) # Even a same-target reissue needs a new native order.
         elseif kind == "resource_deposit_effect" && e["player"] == seat && e["amount"] > 0
@@ -133,5 +147,6 @@ function match_progress(result, seat)
     outcome = terminal["outcome"]
     gates = Dict("gather" => (mined && logged), "workers" => trained, "construction" => (built_farm && built_barracks),
                  "military" => recruited, "attack" => (damage > 0), "victory" => (outcome == "victory"))
-    return obj(; gold, wood, workers, farms, barracks, military, damage, outcome, cycles=terminal["cycle"], gates)
+    return obj(; gold, wood, workers, farms, barracks, military, damage, orders, road_orders, cancellations, repeated_holds, minimum_gap,
+               outcome, cycles=terminal["cycle"], gates)
 end

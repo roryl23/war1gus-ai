@@ -187,7 +187,7 @@ function resume_startup(path, resume, save_path)
           preferences=preferences or {}
         preferences.RebalancedStats=true
           preferences.War1gusAiHost="127.0.0.1"
-          assert(stratagus.gameData.War1gusAiServer==nil,"preparation restored a live model server")
+          assert(GetWar1gusAiServer()==nil,"preparation restored a live model server")
           ReInitAiGameData()
           War1gusAiTeacherProposal=nil
         War1gusAiTeacherEvent=nil

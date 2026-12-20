@@ -122,6 +122,35 @@ end
     end
 end
 
+@testset "Combined evaluations never mix difficulty settings, even hard and unpaced" begin
+    mktempdir() do dir
+        first_path, second_path = joinpath(dir, "first.json"), joinpath(dir, "second.json")
+        output = joinpath(dir, "combined.json")
+        identity = C.curriculum_identity("evaluate", "a"^64)
+        evaluation = obj(schema=1, mode="evaluate", completed=true, catalog_audit=obj(ok=true),
+                         initial_context=obj(scenario="match"), model_identity=identity)
+        function paced(level, cooldown)
+            event = obj(; type="war1gus-ai.difficulty", level, cooldown)
+            return merge(evaluation, obj(events=[event], model_identity=merge(identity, obj(; difficulty=level, cooldown))))
+        end
+        hard = paced("hard", 0)
+        write_json(first_path, hard)
+        for other in (evaluation, paced("normal", C.DIFFICULTY_COOLDOWNS["normal"]))
+            write_json(second_path, other)
+            @test_throws ArgumentError C.combine([first_path, second_path], output)
+        end
+        for invalid in (merge(hard, obj(events=[])), merge(hard, obj(model_identity=identity)),
+                        merge(hard, obj(events=repeat(hard["events"], 2))), paced("easy", 0))
+            write_json(second_path, invalid)
+            @test_throws ArgumentError C.combine([second_path], output)
+        end
+        write_json(second_path, merge(hard, obj(proved=["orc:train:unit-peon"])))
+        combined = C.combine([first_path, second_path], output)
+        @test combined["model_identity"] == hard["model_identity"]
+        @test combined["proved"] == ["orc:train:unit-peon"]
+    end
+end
+
 @testset "Re-promotion rejects incomplete runs and preserves the source" begin
     mktempdir() do dir
         source = joinpath(dir, "original", "capabilities.result.json")
@@ -133,6 +162,14 @@ end
         @test_throws ArgumentError C.repromote([source], destination)
         report["completed"] = true
         archived = v7_learning_contract()
+        v8 = merge(archived, obj(header_features=38, candidate_features=131, policy_version=6, checkpoint_version=8))
+        @test C.compatible_learning_contract(v8, obj(required_checkpoint_version=8))
+        @test !C.compatible_learning_contract(v8, obj(required_checkpoint_version=9))
+        @test !C.compatible_learning_contract(merge(v8, obj(candidate_features=135)), nothing)
+        v9 = merge(v8, obj(candidate_features=135, policy_version=7, checkpoint_version=9))
+        @test C.compatible_learning_contract(v9, obj(required_checkpoint_version=9))
+        @test !C.compatible_learning_contract(v9, obj(required_checkpoint_version=10))
+        @test !C.compatible_learning_contract(merge(v9, obj(candidate_features=136)), nothing)
         for contract in (merge(MANIFEST["learning_contract"], obj(state_protocol=4, candidate_words=12)),
                          merge(archived, obj(candidate_features=131)), merge(archived, obj(header_features=22)),
                          merge(archived, obj(catalog_version=9)), merge(archived, obj(policy_version=6)),
@@ -338,6 +375,21 @@ end
     @test C.prefix_handoff_receipt([events[1:3]..., busy, events[5:end]...], 0, 10)["reason"] == "invalid-root-handoff-receipt"
     unavailable = obj(type="war1gus-ai.lifecycle", event="processor-unavailable")
     @test C.prefix_handoff_receipt([unavailable, events[end]], 0, 10)["reason"] == "model-unavailable"
+end
+
+@testset "Only a cleanly completed model prefix can move the handoff earlier" begin
+    metadata = obj(failure_reason="early-terminal", native_run_completed=true,
+                   checkpoint_unchanged=true, native_outcome="victory", prefix_cycles=1000)
+    ended = [obj(type="curriculum_end", cycle=915)]
+    @test C.early_finish_cycle(metadata, ended) == 915
+    @test C.early_finish_cycle(merge(metadata, obj(native_outcome="defeat")), ended) == 915
+    for invalid in (obj(failure_reason="missing-handoff"), obj(native_run_completed=false),
+                    obj(checkpoint_unchanged=false), obj(native_outcome="timeout"), obj(prefix_cycles=915))
+        @test isnothing(C.early_finish_cycle(merge(metadata, invalid), ended))
+    end
+    for event in ("war1gus-ai.prefix-handoff", "teacher_attempt", "war1gus-ai.demonstration")
+        @test isnothing(C.early_finish_cycle(metadata, [obj(type=event), ended...]))
+    end
 end
 
 @testset "Hybrid model audit requires a greedy checkpoint and actual terminal" begin

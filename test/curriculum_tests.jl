@@ -2,6 +2,7 @@ include(joinpath(@__DIR__, "..", "competence.jl"))
 
 module CurriculumTests
 using Test
+using Sockets
 import ..Competence
 import ..Competence.Curriculum as C
 using ..Competence.Curriculum: obj, field, read_json, write_json, json_value, parse_json_object, MANIFEST

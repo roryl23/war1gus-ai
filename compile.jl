@@ -9,7 +9,8 @@ incremental = "--incremental" in ARGS
   "build",
   force=true,
   cpu_target="generic",
-  include_lazy_artifacts=true,
+  # GPU JLL selectors include their runtimes. Skip optional build logs offline.
+  include_lazy_artifacts=false,
   precompile_execution_file="precompile.jl",
   incremental=incremental,
 )

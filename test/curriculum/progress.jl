@@ -1,3 +1,27 @@
+@testset "Parallel model startup keeps the selected port leased until engine exit" begin
+    held = Ref(0)
+    function can_lease(port)
+        socket = UDPSocket()
+        try
+            return bind(socket, ip"127.0.0.1", port)
+        finally
+            close(socket)
+        end
+    end
+    @test_throws ErrorException C.with_model_port() do port
+        held[] = port
+        @test !can_lease(port)
+        C.with_model_port() do other
+            @test other != port
+            server = listen(ip"127.0.0.1", port)
+            close(server)
+        end
+        @test !can_lease(port)
+        error("engine failed to start")
+    end
+    @test can_lease(held[])
+end
+
 @testset "Refinement replay does not ingest holdout or development games" begin
     mktempdir() do root
         for (group, cases) in pairs(Competence.initial_rounds()), case in cases
@@ -24,9 +48,31 @@
     end
 end
 
+@testset "Refitting rejects shared games across differently packed shards" begin
+    mktempdir() do root
+        function shard(name, games)
+            dir = mkdir(joinpath(root, name))
+            path = joinpath(dir, Competence.REPLAY)
+            write(path, join(games))
+            write_json(joinpath(dir, "replay.json.zst"),
+                       obj(sha256=C.checkpoint_digest(path), sources=[obj(sha256=g) for g in games]))
+            return dir
+        end
+        early = shard("early", ["a", "b"])
+        later = shard("later", ["c", "b"])
+        seen = Set{String}()
+        Competence.verified_replay(early, seen)
+        @test_throws ArgumentError Competence.verified_replay(later, seen)
+        write(joinpath(early, Competence.REPLAY), "modified")
+        @test_throws ArgumentError Competence.verified_replay(early)
+    end
+end
+
 @testset "Paired evaluation covers every seat without reusing training seeds" begin
     fixtures = Competence.evaluation_fixtures()
-    training = Set(c[3] for rounds in (Competence.initial_rounds(), Competence.transfer_rounds())
+    training = Set(c[3] for rounds in (Competence.initial_rounds(), Competence.transfer_rounds(),
+                                       Competence.skirmish_rounds(), Competence.finishing_rounds(),
+                                       Competence.recovery_rounds(), Competence.expansion_rounds(), Competence.siege_rounds())
                    for cases in rounds for c in cases)
     @test all(c -> c[3] ∉ training, fixtures)
     development = Competence.development_fixtures()
@@ -34,13 +80,83 @@ end
     @test isdisjoint(getindex.(development, 3), getindex.(fixtures, 3))
     @test Set((c[1], c[4], c[5]) for c in development) ==
           Set((r, ai, start) for r in ("human", "orc") for (ai, start) in
-              (("classic", :standard), ("passive", :roadless)))
+              (("classic", :standard), ("passive", :roadless), ("passive", :solo), ("passive", :settlers)))
+    calibration = Competence.calibration_fixtures()
+    @test isdisjoint(getindex.(calibration, 3), union(training, getindex.(development, 3), getindex.(fixtures, 3)))
+    ending = Competence.endgame_fixtures()
+    @test isdisjoint(getindex.(ending, 3), union(training, getindex.(development, 3),
+                                               getindex.(fixtures, 3), getindex.(calibration, 3)))
+    @test Set((r, a, o) for (r, _, _, a, o) in ending) ==
+          Set((r, a, o) for r in ("human", "orc") for a in ("classic", "passive") for o in keys(Competence.OPENINGS))
+    towns = Competence.town_fixtures()
+    @test isdisjoint(getindex.(towns, 3), union(training, getindex.(development, 3), getindex.(fixtures, 3),
+                                              getindex.(ending, 3), getindex.(calibration, 3)))
+    @test Set((r, a, o) for (r, _, _, a, o) in towns) ==
+          Set((r, a, o) for r in ("human", "orc") for a in ("classic", "passive") for o in (:solo, :settlers))
+    early, classic = Competence.pressure_fixtures(), Competence.classic_fixtures()
+    reserved = union(training, getindex.(fixtures, 3), getindex.(development, 3), getindex.(calibration, 3),
+                     getindex.(towns, 3), getindex.(ending, 3))
+    @test isdisjoint(getindex.(early, 3), reserved)
+    @test isdisjoint(getindex.(classic, 3), union(reserved, getindex.(early, 3)))
+    siege = Competence.siege_rounds()
+    @test all(c -> c[4] == "classic" && 0 < c[6] < c[5], Iterators.flatten(siege))
+    @test Set(c[1:2] for c in siege.field) == Set((r, s) for r in ("human", "orc") for s in 0:3)
+    deploy, fronts = Competence.deployment_fixtures(), Competence.front_fixtures()
+    @test intersect(deploy, ending) == Competence.pressure_endgames(:standard)
+    @test isdisjoint(getindex.(deploy, 3), union(training, getindex.(classic, 3), getindex.(fixtures, 3),
+                                               getindex.(calibration, 3), getindex.(towns, 3)))
+    screen = Competence.deployment_checks()
+    used = union(reserved, getindex.(early, 3), getindex.(classic, 3), getindex.(deploy, 3))
+    @test isdisjoint(getindex.(screen, 3), used)
+    @test isdisjoint(getindex.(fronts, 3), union(used, getindex.(screen, 3)))
+    for panel in (deploy, screen, fronts)
+        @test all(c -> c[4] == "classic", panel)
+        @test Set((r, start) for (r, _, _, _, start) in panel) ==
+              Set((r, start) for r in ("human", "orc") for start in keys(Competence.OPENINGS))
+        @test Set(c[1:2] for c in panel) == Set((r, s) for r in ("human", "orc") for s in 0:3)
+    end
+    for opening in keys(Competence.OPENINGS)
+        late = Competence.pressure_endgames(opening)
+        @test late ⊆ ending && sort(first.(late)) == ["human", "orc"]
+        @test all(f -> f[4:5] == ("classic", opening), late)
+    end
+    @test sort(getindex.(early, 2)) == collect(0:3)
+    @test sort(first.(early)) == ["human", "human", "orc", "orc"]
+    @test all(f -> f[4] == "classic", [early; classic])
+    @test length(unique(getindex.(classic, 3))) == 8
+    @test Set(f[1:2] for f in classic) == Set((side, seat) for side in ("human", "orc") for seat in 0:3)
+    @test Set((f[4], f[5]) for f in calibration) ==
+          Set((ai, opening) for ai in ("classic", "passive") for opening in keys(Competence.SKIRMISH_OPENINGS))
     for side in ("human", "orc")
         starts(label) = sort([f[2:4] for f in fixtures if f[1] == side && f[5] == label])
         @test starts(:standard) == starts(:roadless)
         @test first.(starts(:standard)) == collect(0:3)
         @test count(t -> last(t) == "classic", starts(:standard)) == 2
     end
+end
+
+@testset "Pressure search distinguishes real finishes from partial wins and timeouts" begin
+    function game(outcome, enemies; attack=true, cycles=48000, cancellations=0, repeated_holds=0)
+        gates = Dict(skill => skill != "attack" || attack for skill in Competence.SKILLS)
+        gates["victory"] = outcome == "victory"
+        return obj(progress=obj(; outcome, gates, cycles, cancellations, repeated_holds), combat=obj(enemy_units=enemies))
+    end
+    rank(games...) = Competence.pressure_rank(Competence.pressure_score(games))
+    timeout = game("timeout", 1)
+    win = game("victory", 0)
+    @test rank(win, game("timeout", 30)) > rank(game("victory", 0; attack=false), timeout)
+    @test rank(timeout) > rank(game("defeat", 0; cycles=3000))
+    @test rank(timeout) > rank(game("timeout", 3))
+    @test rank(timeout) > rank(game("timeout", 0; cancellations=10))
+    @test rank(timeout) > rank(game("timeout", 0; repeated_holds=10))
+    @test rank(game("victory", 0; cycles=38000)) > rank(win)
+    @test rank(game("victory", 0; attack=false), timeout) == rank(game("timeout", 0; attack=false), timeout)
+    keeps = Competence.preserves_games
+    @test keeps([win, timeout], [win, win])
+    @test !keeps([win, timeout], [timeout, win])
+    @test !keeps([timeout, timeout], [win, game("defeat", 1)])
+    @test !keeps([timeout, timeout], [win, game("timeout", 1; attack=false)])
+    @test !keeps([timeout], [game("victory", 0; repeated_holds=1)])
 end
 
 @testset "Competence requires skills and a win in the same game" begin
@@ -51,7 +167,7 @@ end
         return obj(; race, opponent, checkpoint_sha256=repeat("a", 64),
                    opening=opponent == "classic" ? Competence.OPENINGS.roadless : Competence.STANDARD,
                    combat=obj(frontline_spawns=4, kills=3, razings=win ? 1 : 0),
-                   progress=obj(; gates, outcome=win ? "victory" : "timeout"))
+                   progress=obj(; gates, orders=40, road_orders=3, cancellations=1, outcome=win ? "victory" : "timeout"))
     end
     games = [row(r, a) for r in ("human", "orc") for a in ("passive", "classic")]
     summary = Competence.summarize(games)
@@ -66,6 +182,7 @@ end
     @test partial["by_race_opponent"]["orc-classic"]["complete"] == 1
     @test partial["by_race_opponent"]["orc-classic"]["outcomes"]["victory"] == 1
     @test partial["by_race_opponent"]["orc-classic"]["combat"] == obj(frontline_spawns=8, kills=6, razings=1)
+    @test partial["by_race_opponent"]["orc-classic"]["orders"] == obj(orders=80, road_orders=6, cancellations=2)
 end
 
 @testset "A greedy terminal must close the evaluated decisions" begin
@@ -147,6 +264,7 @@ end
         result = evaluation([gather; first_job; next_job; farm; base; recruit]; race)
         progress = C.match_progress(parse_json_object(json_value(result)), 2)
         @test progress == obj(gold=200, wood=75, workers=2, farms=1, barracks=1, military=1, damage=0,
+                              orders=7, road_orders=0, cancellations=0, repeated_holds=0, minimum_gap=20,
                               outcome="timeout", cycles=8000, gates=Dict("gather" => true, "workers" => true,
                                   "construction" => true, "military" => true, "attack" => false, "victory" => false))
 
@@ -158,6 +276,36 @@ end
         @test (score["wood"], score["workers"], score["barracks"], score["military"]) == (75, 2, 0, 0)
         @test score["gates"] == Dict("gather" => false, "workers" => false, "construction" => false,
                                     "military" => false, "attack" => false, "victory" => true)
+    end
+
+    @testset "Order churn excludes failed and opponent publications" begin
+        road = publish(10, 21, "unit-human-town-hall", "build-at"; argument_type="unit-road")
+        cancel = publish(40, 33, "unit-human-lumber-mill", "cancel-research")
+        result = evaluation([road, merge(road, obj(cycle=20, player=0)), merge(road, obj(cycle=30, published=false)),
+                             cancel, merge(cancel, obj(cycle=50, published=false)),
+                             merge(cancel, obj(cycle=60, verb="research")), merge(cancel, obj(cycle=70, verb="cancel-training"))])
+        score = C.match_progress(result, 2)
+        @test (score["orders"], score["road_orders"], score["cancellations"]) == (4, 1, 2)
+        @test !score["gates"]["construction"]
+        hold = publish(80, 33, "unit-human-lumber-mill", "stand-ground")
+        holds = [hold, merge(hold, obj(cycle=90, actor=34)), merge(hold, obj(cycle=100, published=false)),
+                 merge(hold, obj(cycle=110)), merge(hold, obj(cycle=120, verb="research")), merge(hold, obj(cycle=130))]
+        @test C.match_progress(evaluation(holds), 2)["repeated_holds"] == 1
+    end
+
+    @testset "Pacing counts only our successful commands, not attempts or waits" begin
+        start = publish(10, 22, "unit-peasant", "resource")
+        function paced(last)
+            events = [start, merge(start, obj(cycle=12, player=1)), merge(start, obj(cycle=16, published=false)),
+                      merge(start, obj(cycle=last))]
+            result = evaluation(events)
+            result["model_identity"]["cooldown"] = 150
+            return C.match_progress(result, 2)
+        end
+        @test paced(160)["minimum_gap"] == 150
+        @test paced(210)["orders"] == 2
+        @test_throws ArgumentError paced(159)
+        @test C.match_progress(evaluation([start]), 2)["minimum_gap"] === nothing
     end
 
     @testset "Damage belongs to an active order and live unit slots" begin

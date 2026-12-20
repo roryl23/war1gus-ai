@@ -198,7 +198,7 @@ end
             names = ("state_protocol", "header_words", "header_features", "entity_words", "entity_features",
                      "candidate_words", "candidate_features", "catalog_version", "policy_version",
                      "checkpoint_version")
-            @test map(name -> contract[name], names) == (5, 22, 38, 19, 64, 13, 131, 10, 6, 8)
+            @test map(name -> contract[name], names) == (5, 22, 38, 19, 64, 13, 136, 10, 8, 10)
             current = evaluate(Dict{String,Any}[]; learning_contract=contract)
             @test current["learning_contract"] == contract
         end

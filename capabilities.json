@@ -8,10 +8,10 @@
     "entity_words": 19,
     "entity_features": 64,
     "candidate_words": 13,
-    "candidate_features": 131,
+    "candidate_features": 136,
     "catalog_version": 10,
-    "policy_version": 6,
-    "checkpoint_version": 8
+    "policy_version": 8,
+    "checkpoint_version": 10
   },
   "normal_races": {
     "human": {

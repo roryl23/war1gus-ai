@@ -12,8 +12,9 @@ Collect/evaluate require --race human|orc --seat 0..3 --seed N --runtime DIR --c
   --scenario NAME                         $(join(SCENARIOS, ", "))
   --size 64|128 --cycles N                Defaults: 64, 96000 (minimum 256 cycles)
   --gold N --wood N --starting-workers N   Workers: 1..16 (default 3)
-  --starting-roads 0|1                    Match only (default 1)
+  --starting-hall 0|1 --starting-roads 0|1 Match only (both default 1; no hall requires no roads)
   --opponent-ai classic|passive            Match opponents (default classic)
+  --difficulty easy|normal|hard            Match evaluation only: pace the model seat (default off)
   Match reports and corpora use zstd (.zst); keep the files together.
   --prefix-cycles N                       Match collection: model before teacher handoff
   --magic-spell ID --magic-actor ID --magic-preference manual|auto
@@ -23,7 +24,8 @@ Collect/evaluate require --race human|orc --seat 0..3 --seed N --runtime DIR --c
 require_option(ok, message) = ok || throw(ArgumentError(message))
 function parse_options(argv)
  defaults = (race=nothing, seat=nothing, seed=nothing, scenario="economy", size=64, gold=nothing,
-             wood=nothing, starting_workers=3, starting_roads=1, opponent_ai="classic", runtime=nothing,
+             wood=nothing, starting_workers=3, starting_hall=nothing, starting_roads=1,
+             opponent_ai="classic", difficulty=nothing, runtime=nothing,
              checkpoint=nothing, output=nothing, cycles=96000, prefix_cycles=0,
              engine=joinpath(ROOT, "stratagus", "result", "bin", "stratagus"),
              binary=get(ENV, "WAR1GUS_AI_BINARY", ""), reports=String[], magic_spell=nothing,
@@ -59,7 +61,7 @@ function parse_options(argv)
     i += 1
    end
    options[key] = paths
-  elseif key in (:seat, :seed, :size, :gold, :wood, :starting_workers, :starting_roads, :cycles, :prefix_cycles)
+  elseif key in (:seat, :seed, :size, :gold, :wood, :starting_workers, :starting_hall, :starting_roads, :cycles, :prefix_cycles)
    options[key] = tryparse(Int, value; base=10)
    require_option(!isnothing(options[key]), "$flag requires an integer")
   else
@@ -67,16 +69,25 @@ function parse_options(argv)
   end
  end
  require_option(!isnothing(mode) && !isnothing(options[:output]), "mode and --output are required")
+ match_run = mode in ("collect", "evaluate") && options[:scenario] == "match"
+ require_option(isnothing(options[:starting_hall]) || match_run, "--starting-hall requires collect or evaluate --scenario match")
+ options[:starting_hall] = something(options[:starting_hall], 1)
  a = (; mode, (k => options[k] for k in keys(defaults))...)
  require_option(a.scenario in SCENARIOS, "unknown scenario: $(a.scenario)")
  require_option(a.race in (nothing, "human", "orc"), "--race must be human or orc")
  require_option(isnothing(a.seat) || a.seat in 0:3, "--seat must be between 0 and 3")
  require_option(a.size in (64, 128), "--size must be 64 or 128")
  require_option(a.starting_roads in (0, 1), "--starting-roads must be 0 or 1")
+ require_option(a.starting_hall in (0, 1), "--starting-hall must be 0 or 1")
+ require_option(a.starting_hall == 1 || a.starting_roads == 0, "--starting-hall 0 requires --starting-roads 0")
+ if !isnothing(a.difficulty)
+  require_option(mode == "evaluate" && match_run, "--difficulty requires evaluate --scenario match")
+  require_option(haskey(DIFFICULTY_COOLDOWNS, a.difficulty), "--difficulty must be easy, normal or hard")
+ end
  require_option(a.opponent_ai in ("classic", "passive"), "unknown --opponent-ai")
  require_option(a.magic_preference in ("manual", "auto"), "unknown --magic-preference")
  match_collection = mode == "collect" && a.scenario == "match"
- require_option(a.opponent_ai != "passive" || (mode in ("collect", "evaluate") && a.scenario == "match"),
+ require_option(a.opponent_ai != "passive" || match_run,
                 "--opponent-ai passive requires collect or evaluate --scenario match")
  require_option(a.prefix_cycles == 0 || a.prefix_cycles > 0 && match_collection,
                 "--prefix-cycles must be >=0; positive values require collect --scenario match")
@@ -155,6 +166,7 @@ function scenario_config(a)
               size=a.size, simulationSeed=mod(a.seed, 2^31))
  merge!(config, MANIFEST["normal_races"][a.race])
  if a.scenario == "match"
+  config["startingHall"] = a.starting_hall
   config["startingRoads"] = a.starting_roads
   config["opponentAiType"] = a.opponent_ai
  end

@@ -4,6 +4,14 @@ lua(value::AbstractString) = "\"" * replace(value, "\\" => "\\\\", "\"" => "\\\"
 lua(values::Union{Tuple,AbstractVector}) = "{" * join((lua(v) for v in values), ',') * "}"
 lua(d::AbstractDict) = "{" * join(("[$(lua(k))]=$(lua(d[k]))" for k in sort!(collect(keys(d)))), ',') * "}"
 
+const DIFFICULTY_COOLDOWNS = Dict("easy" => 150, "normal" => 60, "hard" => 0)
+
+function difficulty_recorded(receipts, level)
+ isnothing(level) && return isempty(receipts)
+ return haskey(DIFFICULTY_COOLDOWNS, level) && length(receipts) == 1 &&
+        field(only(receipts), "level") == level && field(only(receipts), "cooldown") === DIFFICULTY_COOLDOWNS[level]
+end
+
 function curriculum_identity(mode, checkpoint_sha256)
  evaluate = mode == "evaluate"
  identity = obj(; checkpoint_sha256, selection=evaluate ? "greedy" : "teacher",
@@ -29,12 +37,26 @@ function read_events(path)
  end
 end
 
-function free_tcp_port()
- socket = listen(ip"127.0.0.1", 0)
- try
-  return Int(getsockname(socket)[2])
- finally
-  close(socket)
+# The engine starts the TCP server after map setup. A TCP probe alone
+# releases the port too soon: another curriculum worker can pick it in
+# that gap. Hold a same-number loopback UDP lease across the entire child
+# process group, including setup. The server can still bind its TCP port.
+function with_model_port(f)
+ while true
+  lease = UDPSocket()
+  try
+   probe = listen(ip"127.0.0.1", 0)
+   local port
+   try
+    port = Int(getsockname(probe)[2])
+    bind(lease, ip"127.0.0.1", port) || continue
+   finally
+    close(probe)
+   end
+   return f(port)
+  finally
+   close(lease)
+  end
  end
 end
 
@@ -42,7 +64,10 @@ function run_engine(command::Cmd, env, stdout_path, stderr_path, timeout_seconds
                     timeout_message="Curriculum engine exceeded wall-clock deadline")
  function launch(out)
   open(stderr_path, "w") do err
-   timed_out, status = run_match_process(Cmd(command; dir=ROOT), env, out, timeout_seconds; error_log=err)
+   timed_out, status = with_model_port() do port
+    env["WAR1GUS_AI_PORT"] = string(port)
+    run_match_process(Cmd(command; dir=ROOT), env, out, timeout_seconds; error_log=err)
+   end
    timed_out && println(err, '\n', timeout_message)
    return timed_out ? -9 : status
   end
@@ -55,7 +80,8 @@ function launch_scenario(a, config, directory, stdout_path, runtime)
  startup = joinpath(directory, "start.lua")
  # Match openings are ordinary fresh games; prepared-save fixtures keep their own lifecycle.
  match = a.scenario == "match"
- start = match ? "InitGameVariables()\nSetFogOfWar(false)\nStartMap($(lua(map_path)))" :
+ difficulty = isnothing(a.difficulty) ? "" : "SetWar1gusAiDifficulty($(lua(a.difficulty)))\n"
+ start = match ? "InitGameVariables()\n$(difficulty)SetFogOfWar(false)\nStartMap($(lua(map_path)))" :
                  "RunMap($(lua(map_path)),false)"
  write(startup, """
  preferences=preferences or {}
@@ -74,8 +100,11 @@ function launch_scenario(a, config, directory, stdout_path, runtime)
  """)
  env = engine_environment(a, "model.jsonl", a.mode == "collect")
  flags = match ? ["-H"] : String[]
+ # Late games with large armies can run below 40 cycles/s in a parallel
+ # batch. Scale the process watchdog, never the simulated match horizon.
+ deadline = match ? max(1200, cld(a.cycles, 20)) : 1200
  return run_engine(`$(a.engine) $flags -b -r -u $directory -d $runtime -c $startup`, env, stdout_path,
-                   joinpath(a.output, "engine.stderr"), 1200)
+                   joinpath(a.output, "engine.stderr"), deadline)
 end
 
 function engine_environment(a, log_name, collect_demonstrations)
@@ -84,7 +113,7 @@ function engine_environment(a, log_name, collect_demonstrations)
             "WAR1GUS_AI_EVAL_TRAINING_MIXTURE" => "0", "WAR1GUS_AI_TRAIN_PLAYER" => string(a.seat),
             "WAR1GUS_AI_SEED" => string(a.seed), "WAR1GUS_AI_SNAPSHOT" => a.checkpoint,
             "WAR1GUS_AI_LEAGUE_DIR" => joinpath(a.output, "league"), "WAR1GUS_AI_BINARY" => a.binary,
-            "WAR1GUS_AI_CHECKPOINT" => a.checkpoint, "WAR1GUS_AI_PORT" => string(free_tcp_port()),
+            "WAR1GUS_AI_CHECKPOINT" => a.checkpoint,
             "XDG_STATE_HOME" => joinpath(a.output, "state"), "WAR1GUS_AI_LOG_PATH" => joinpath(a.output, log_name),
             "WAR1GUS_AI_EXECUTION_DIAGNOSTICS" => "1", "WAR1GUS_AI_VERBOSE_LOG" => "1",
             "WAR1GUS_AI_COLLECT_DEMONSTRATIONS" => (collect_demonstrations ? "1" : "0"),
@@ -141,8 +170,11 @@ function opening_recorded(context, a)
  length(players) == 4 && Set(field(p, "player") for p in players) == Set(0:3) || return false
  for p in players
   seat, race = p["player"], p["race"]
-  required = match || seat == a.seat ? a.starting_workers : 5
-  field(p, "active_units", 0) >= required + 1 && field(p, "gold") == a.gold && field(p, "wood") == a.wood || return false
+  field(p, "gold") == a.gold && field(p, "wood") == a.wood || return false
+  # Match rosters already require exact counts for all four forces below.
+  match && continue
+  required = seat == a.seat ? a.starting_workers : 5
+  field(p, "active_units", 0) >= required + 1 || return false
   active(u) = field(u, "owner") == seat && field(u, "active") === true
   any(u -> active(u) && field(u, "ident") == "unit-$race-town-hall", units) || return false
   worker = race == "orc" ? "unit-peon" : "unit-peasant"
@@ -150,7 +182,7 @@ function opening_recorded(context, a)
  end
  mines = count(u -> field(u, "owner") == 15 && field(u, "ident") == "unit-gold-mine" && field(u, "held", 0) > 0, units)
  return mines >= (match ? 4 : 12) && field(context, "forest_tiles", 0) > 0 && field(context, "size") == a.size &&
-        (!match || context["starting_roster"]["valid"])
+        (!match || field(context, "scenario") == "match" && context["starting_roster"]["valid"])
 end
 
 function observed_report(events, a, config, status, identity, metadata)
@@ -169,6 +201,13 @@ function observed_report(events, a, config, status, identity, metadata)
              any(e -> e["type"] == "curriculum_end", events) &&
              any(e -> e["type"] == "curriculum_rules" && field(e, "rebalanced_stats") === true, events) &&
              !any(e -> e["type"] == "execution_dropped" && field(e, "count", 0) > 0, events)
+ difficulty = oftype("war1gus-ai.difficulty")
+ if !difficulty_recorded(difficulty, a.difficulty)
+  completed = false
+ elseif !isempty(difficulty)
+  identity["difficulty"] = only(difficulty)["level"]
+  identity["cooldown"] = only(difficulty)["cooldown"]
+ end
  if a.scenario == "cargo"
   cargo = [e for e in oftype("curriculum_precondition_ready") if field(e, "source") == "saved-unit-cargo" &&
            field(e, "player") == a.seat && field(e, "held", 0) > 0 && field(e, "resource_id") isa Union{String,Int}]
@@ -181,11 +220,13 @@ function observed_report(events, a, config, status, identity, metadata)
   completed &= field(simulation, "headless") === true && field(simulation, "frames") == 0 &&
                field(simulation, "cycles") == field(single("curriculum_end"), "cycle")
   if !isnothing(context)
-   context = merge(context, obj(starting_roster=match_starting_roster(context, a.starting_workers, a.starting_roads)))
+   roster = match_starting_roster(context, a.starting_workers, a.starting_roads, a.starting_hall)
+   context = merge(context, obj(starting_roster=roster))
   end
   stats = oftype("curriculum_match_end_stats")
   ready = single("curriculum_match_opponents_ready")
-  completed &= field(single("curriculum_end"), "outcome") in ("victory", "defeat", "draw", "timeout") &&
+  completed &= field(workers, "actual_owned") == a.starting_workers &&
+               field(single("curriculum_end"), "outcome") in ("victory", "defeat", "draw", "timeout") &&
                length(stats) == 4 && Set(field(e, "player") for e in stats) == Set(0:3) &&
                field(ready, "player") == a.seat && field(ready, "local_player") == a.seat &&
                field(ready, "opponents") == 3 && isempty(oftype("curriculum_match_precondition_failed"))
@@ -227,6 +268,25 @@ function run_scenario(a, config, before; runtime=nothing)
  # Only a complete, persisted report and corpus supersede the engine transcript.
  compact && rm(stdout_path)
  return result
+end
+
+# A cleanly finished model-only episode has no teacher labels. The standalone
+# collector still fails; a training round can schedule a different handoff.
+struct PrefixEnded <: Exception
+ cycle::Int
+ message::String
+end
+Base.showerror(io::IO, error::PrefixEnded) = print(io, error.message)
+
+function early_finish_cycle(metadata, events)
+ field(metadata, "failure_reason") == "early-terminal" &&
+  field(metadata, "native_run_completed") === true && field(metadata, "checkpoint_unchanged") === true &&
+  field(metadata, "native_outcome") in ("victory", "defeat") || return nothing
+ any(e -> e["type"] == "war1gus-ai.prefix-handoff" || startswith(e["type"], "teacher_") ||
+          e["type"] == "war1gus-ai.demonstration", events) && return nothing
+ terminal = only(e for e in events if e["type"] == "curriculum_end")
+ cycle = terminal["cycle"]
+ return 2 <= cycle < metadata["prefix_cycles"] ? cycle : nothing
 end
 
 function finish_scenario(a, config, before, status, stdout_path; compact)
@@ -276,7 +336,15 @@ function finish_scenario(a, config, before, status, stdout_path; compact)
   problem = isnothing(reason) ? "engine run incomplete, rebalanced rules missing, or execution diagnostics dropped" :
             "model-prefix collection failed: $reason"
   stderr_name = compact && filesize(joinpath(a.output, "engine.stderr")) > 0 ? "engine.stderr.zst" : "engine.stderr"
-  throw(ArgumentError("$problem; inspect $stdout_path and $stderr_name"))
+  message = "$problem; inspect $stdout_path and $stderr_name"
+  if reason == "early-terminal"
+   cycle = early_finish_cycle(metadata, events)
+   if !isnothing(cycle)
+    check_greedy_evaluation(a, a.checkpoint, events, "model.jsonl"; require_terminal=true)
+    throw(PrefixEnded(cycle, message))
+   end
+  end
+  throw(ArgumentError(message))
  elseif a.mode == "collect" && result["promoted_records"] == 0
   throw(ArgumentError("no demonstrated action produced a verified real effect; corpus is empty"))
  end

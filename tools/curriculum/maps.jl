@@ -194,7 +194,9 @@ function map_setup(layout, config)
   place("unit-footman", dx, dy; owner=enemy, name)
   push!(setup, "DamageUnit(-1,$name,9999)")
  end
- scenario == "opening" || place(hall, 0, 0)
+ if scenario != "opening" && layout.starting_hall == 1
+  place(hall, 0, 0)
+ end
  if scenario == "control"
   control = config["control"]
   if control["category"] in ("owned-summon", "owned-hero-summon")
@@ -428,19 +430,18 @@ function map_corners(layout)
  rival_worker = lua(opposite == "orc" ? "unit-peon" : "unit-peasant")
  mid = size ÷ 2
  if scenario == "match"
-  # Full matches start with workers only; native opponents train their forces.
+  # Mirror the selected seat's opening without preplacing any combat units.
+  rival_hall = layout.starting_hall == 1 ?
+               "CreateUnit((p - $seat) % 2 == 0 and $(lua(hall)) or $enemy_hall,p,{x,y})" : ""
+  rival_road = starting_roads == 1 ? "CreateUnit(\"unit-road\",15,{x + dx * 4,y})" : ""
   corners = """
-
-
-
   for p=0,3 do
      if p ~= $seat then
         local x = (p == $enemy or p == $a) and $ex or $base_x
         local y = (p == $enemy or p == $b) and $ey or $base_y
         local dx, dy = x < $mid and 1 or -1, y < $mid and 1 or -1
-        CreateUnit((p - $seat) % 2 == 0 and $(lua(hall)) or
-           $enemy_hall,p,{x,y})
-        if $starting_roads == 1 then CreateUnit("unit-road",15,{x + dx * 4,y}) end
+        $rival_hall
+        $rival_road
         for i=1,$starting_workers do
            local wx = i <= 3 and i or i <= 13 and i - 3 or i - 9
            local wy = i <= 3 and 5 or i <= 13 and 4 or 3
@@ -480,6 +481,7 @@ function generated_map(directory, config, seed)
  scenario, race, size = config["scenario"], config["race"], config["size"]
  seat, enemy, worker = config["player"], config["enemy"], config["worker"]
  starting_workers = get(config, "startingWorkers", 3)
+ starting_hall = get(config, "startingHall", 1)
  starting_roads = get(config, "startingRoads", 1)
  base_x = iszero(seed & 1) ? layout_randint(rng, 8, 17) : layout_randint(rng, size - 23, size - 14)
  base_y = iszero(seed & 2) ? layout_randint(rng, 8, 17) : layout_randint(rng, size - 23, size - 14)
@@ -487,7 +489,7 @@ function generated_map(directory, config, seed)
  sx, sy = inward(base_x, size), inward(base_y, size)
  opposite = race == "human" ? "orc" : "human"
  hall = "unit-$race-town-hall"
- layout = (; scenario, race, size, seat, enemy, worker, starting_workers, starting_roads,
+ layout = (; scenario, race, size, seat, enemy, worker, starting_workers, starting_hall, starting_roads,
            base_x, base_y, ex, ey, sx, sy, opposite, hall)
  suffix = size == 64 ? "" : "-size$size"
  config["map"] = "synthetic-$scenario-$race-seat$seat-seed$seed$suffix"

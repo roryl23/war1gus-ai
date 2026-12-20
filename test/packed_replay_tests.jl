@@ -23,6 +23,19 @@
   @test fields.(War1gusAI.read_demonstrations(replay)) == fields.(War1gusAI.read_demonstrations(sources))
   cycles(paths) = [s.observation.header[4] for s in War1gusAI.read_demonstrations(paths; wait_stride=3)]
   @test cycles([replay, compressed]) == [10, 20, 25, 30, 35, 40, 50, 40, 50]
+  # A historical shard must never be held out, nor may successive stages
+  # from a held-out game appear in training after Wait thinning.
+  old = joinpath(root, "previous.jsonl")
+  write(old, row(1, 13, 1))
+  starts = Int[]
+  samples = War1gusAI._read_demonstrations([old, replay], 3, starts, 2)
+  for seed in (1, 8, 12)
+   train, validation, heldout = War1gusAI._game_partition(samples, starts, MersenneTwister(seed), 0.5)
+   expected = ([10, 20, 25, 30, 35], [40, 50])
+   @test [s.observation.header[4] for s in validation] == expected[only(heldout)]
+   @test [s.observation.header[4] for s in train] == [1; expected[3-only(heldout)]]
+  end
+  @test_throws ArgumentError War1gusAI._game_partition(samples, [1], MersenneTwister(8), 0.2)
 
   bad = joinpath(root, "bad.w1replay.zst")
   @test_throws ArgumentError War1gusAI.write_replay(String[], bad)

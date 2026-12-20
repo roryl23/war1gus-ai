@@ -16,7 +16,13 @@
   end
   for (mode, scenario) in (("evaluate", "economy"), ("collect", "economy"), ("repromote", "match"), ("combine", "match"))
    reject([mode, "--scenario", scenario, "--opponent-ai", "passive"], "passive requires collect or evaluate --scenario match")
+   reject([mode, "--scenario", scenario, "--starting-hall=0", "--starting-roads=0"], "--starting-hall requires collect or evaluate --scenario match")
+   reject([mode, "--scenario", scenario, "--difficulty=easy"], "--difficulty requires evaluate --scenario match")
   end
+  reject(["collect", "--scenario=match", "--difficulty=normal"], "--difficulty requires evaluate --scenario match")
+  reject(["evaluate", "--scenario=match", "--difficulty=fast"], "--difficulty must be easy, normal or hard")
+  reject(["collect", "--scenario=match", "--starting-hall=2"], "--starting-hall must be 0 or 1")
+  reject(["evaluate", "--scenario=match", "--starting-hall=0"], "--starting-hall 0 requires --starting-roads 0")
   common = ["--cycles", "256", "--race", "human", "--seat", "0", "--seed", "5301", "--runtime", dir,
             "--engine", readable, "--binary", readable, "--reports", readable]
   for (mode, scenario, threshold, reason) in (
@@ -35,6 +41,18 @@
   passive = C.parse_options(["evaluate"; args[2:end]; "--scenario=match"; "--opponent-ai=passive"])
   @test C.scenario_config(passive)["opponentAiType"] == "passive"
   @test passive.prefix_cycles == 0
+  @test isnothing(passive.difficulty)
+  @test C.scenario_config(passive)["startingHall"] == 1
+  workers = [args[2:end]; "--scenario=match"; "--starting-workers=1"; "--starting-hall"; "0"; "--starting-roads=0"]
+  @test C.scenario_config(C.parse_options(["collect"; workers]))["startingHall"] == 0
+  for level in ("easy", "normal", "hard")
+   paced = C.parse_options(["evaluate"; workers; "--difficulty"; level])
+   @test paced.difficulty == level
+   config = C.scenario_config(paced)
+   @test config["startingHall"] == config["startingRoads"] == 0
+   @test config["startingWorkers"] == 1
+   @test config["opponentAiType"] == "classic"
+  end
   magic = C.scenario_config(C.parse_options([args; "--scenario=magic"; "--magic-spell"; "spell-slow"]))
   @test magic["magicActor"] == "unit-spider"
   @test magic["magicSourceActor"] == "unit-medivh"
