@@ -1,9 +1,10 @@
-include(joinpath(@__DIR__, "..", "curriculum.jl"))
+include(joinpath(@__DIR__, "..", "competence.jl"))
 
 module CurriculumTests
 using Test
-import ..Curriculum as C
-using ..Curriculum: obj, field, read_json, write_json, json_value, parse_json_object, MANIFEST
+import ..Competence
+import ..Competence.Curriculum as C
+using ..Competence.Curriculum: obj, field, read_json, write_json, json_value, parse_json_object, MANIFEST
 
 function demonstration(cycle, identity; selected=1, stage=nothing, verb=nothing, actor=28)
  header = [5; zeros(Int, 7); 64; 64; 1; 2; zeros(Int, 10)]
@@ -25,5 +26,7 @@ end
  include("curriculum/promotion.jl")
  include("curriculum/prepared.jl")
  include("curriculum/teacher.jl")
+ include("curriculum/progress.jl")
+ include("curriculum/league.jl")
 end
 end

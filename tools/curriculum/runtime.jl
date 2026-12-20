@@ -3,7 +3,6 @@ lua(value::Union{Integer,AbstractFloat}) = string(value)
 lua(value::AbstractString) = "\"" * replace(value, "\\" => "\\\\", "\"" => "\\\"", "\n" => "\\n") * "\""
 lua(values::Union{Tuple,AbstractVector}) = "{" * join((lua(v) for v in values), ',') * "}"
 lua(d::AbstractDict) = "{" * join(("[$(lua(k))]=$(lua(d[k]))" for k in sort!(collect(keys(d)))), ',') * "}"
-checkpoint_digest(path) = bytes2hex(open(sha256, path))
 
 function curriculum_identity(mode, checkpoint_sha256)
  evaluate = mode == "evaluate"
@@ -22,28 +21,6 @@ function parse_events(lines)
   isnothing(event) || push!(events, event)
  end
  return events
-end
-
-# Preserve symlinks but prune the installed AI bundle *before* copying. The chosen
-# model binary and private checkpoint are external to this temporary runtime.
-function overlay_runtime(source, directory)
- target = joinpath(directory, "data.War1gus")
- function copy_tree(relative)
-  mkdir(joinpath(target, relative))
-  for name in readdir(joinpath(source, relative); sort=false)
-   path = joinpath(relative, name)
-   path == joinpath("scripts", "ai", "war1gus") && continue
-   src = joinpath(source, path)
-   if !islink(src) && isdir(src) && path in ("scripts", joinpath("scripts", "ai"))
-    copy_tree(path)
-   else
-    cp(src, joinpath(target, path); follow_symlinks=false)
-   end
-  end
- end
- copy_tree("")
- sync_runtime(ROOT, target)
- return target
 end
 
 function free_tcp_port()
@@ -70,6 +47,10 @@ function launch_scenario(a, config, directory)
  runtime = overlay_runtime(a.runtime, directory)
  map_path = generated_map(directory, config, a.seed)
  startup = joinpath(directory, "start.lua")
+ # Match openings are ordinary fresh games; prepared-save fixtures keep their own lifecycle.
+ match = a.scenario == "match"
+ start = match ? "InitGameVariables()\nSetFogOfWar(false)\nStartMap($(lua(map_path)))" :
+                 "RunMap($(lua(map_path)),false)"
  write(startup, """
  preferences=preferences or {}
  preferences.RebalancedStats=true
@@ -81,12 +62,13 @@ function launch_scenario(a, config, directory)
  InitGameSettings()
  math.randomseed($(config["simulationSeed"]))
  GameSettings.GameType=-1
- RunMap($(lua(map_path)),false)
+ $start
  Exit(0)
  end
  """)
  env = engine_environment(a, "model.jsonl", a.mode == "collect")
- return run_engine(`$(a.engine) -b -r -d $runtime -c $startup`, env, joinpath(a.output, "engine.stdout"),
+ flags = match ? ["-H"] : String[]
+ return run_engine(`$(a.engine) $flags -b -r -u $directory -d $runtime -c $startup`, env, joinpath(a.output, "engine.stdout"),
                    joinpath(a.output, "engine.stderr"), 1200)
 end
 
@@ -189,6 +171,9 @@ function observed_report(events, a, config, status, identity, metadata)
  end
  context = a.scenario in ("economy-diverse", "match") ? single("curriculum_initial_context") : nothing
  if a.scenario == "match"
+  simulation = single("simulation_end")
+  completed &= field(simulation, "headless") === true && field(simulation, "frames") == 0 &&
+               field(simulation, "cycles") == field(single("curriculum_end"), "cycle")
   if !isnothing(context)
    context = merge(context, obj(starting_roster=match_starting_roster(context, a.starting_workers, a.starting_roads)))
   end
@@ -229,14 +214,17 @@ function run_scenario(a, config, before)
   nothing
  end
  if after != before && a.prefix_cycles == 0
-  println(stderr, "Input checkpoint changed during curriculum run: $before -> $after")
-  return 2
+  throw(ArgumentError("input checkpoint changed during curriculum run: $before -> $after"))
  end
  events = parse_events(eachline(joinpath(a.output, "engine.stdout")))
  identity = curriculum_identity(a.mode, before)
  metadata = collection_metadata!(identity, events, a, before, after)
  result = observed_report(events, a, config, status, identity, metadata)
  reason = field(metadata, "failure_reason")
+ if a.mode == "evaluate" && a.scenario == "match" && result["completed"]
+  check_greedy_evaluation(a, a.checkpoint, events, "model.jsonl"; require_terminal=true)
+  result["progress"] = match_progress(result, a.seat)
+ end
  if a.mode == "collect"
   corpus = joinpath(a.output, "demonstrations.jsonl")
   if a.prefix_cycles > 0
@@ -259,13 +247,11 @@ function run_scenario(a, config, before)
  end
  write_json(joinpath(a.output, "capabilities.result.json"), result)
  if !result["completed"]
-  println(stderr, isnothing(reason) ? "Engine run incomplete, rebalanced rules missing, or execution diagnostics dropped; " :
-          "Model-prefix collection failed: $reason; ", "inspect engine.stdout/engine.stderr")
-  return 2
+  problem = isnothing(reason) ? "engine run incomplete, rebalanced rules missing, or execution diagnostics dropped" :
+            "model-prefix collection failed: $reason"
+  throw(ArgumentError("$problem; inspect $(a.output)/engine.stdout and engine.stderr"))
  elseif a.mode == "collect" && result["promoted_records"] == 0
-  println(stderr, "No demonstrated action produced a verified real effect; corpus is empty")
-  return 2
+  throw(ArgumentError("no demonstrated action produced a verified real effect; corpus is empty"))
  end
- println(json_value(delete!(result, "events")))
- return 0
+ return delete!(result, "events")
 end

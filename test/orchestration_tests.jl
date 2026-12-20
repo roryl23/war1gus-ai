@@ -36,9 +36,14 @@ end
  @test_throws ArgumentError parse_options(orchestration_args("evaluate"; extras=["--held-out-map", "ice", "--league-snapshot", joinpath(tempdir(), "frozen-opponent")]))
  @test_throws ArgumentError parse_options(orchestration_args("evaluate"; extras=["--held-out-map", "ice", "--checkpoint", joinpath(tempdir(), "policy"), "--reset"]))
  @test_throws ArgumentError parse_options(orchestration_args("train"; extras=["--map", "goldrush", "--training-mixture"]))
+ withenv("WAR1GUS_AI_READ_ONLY" => "true") do
+  @test_throws ArgumentError parse_options(orchestration_args("train"; extras=["--map", "goldrush", "--checkpoint", "policy", "--reset"]))
+ end
  @test_throws ArgumentError parse_options(orchestration_args("evaluate"; extras=["--held-out-map", "ice", "--checkpoint", "policy", "--training-mixture", "--training-mixture"]))
  for (mode, selection) in (("train", ["--map", "goldrush"]), ("evaluate", ["--held-out-map", "ice", "--checkpoint", joinpath(tempdir(), "policy")]))
   @test_throws ArgumentError parse_options(orchestration_args(mode; extras=[selection; "--fast-forward"; "--fast-forward"]))
+  @test_throws ArgumentError parse_options(orchestration_args(mode; extras=[selection; "--headless"; "--headless"]))
+  @test_throws ArgumentError parse_options(orchestration_args(mode; extras=[selection; "--headless"; "--fast-forward"]))
  end
  @test_throws ArgumentError parse_options(orchestration_args("train"; extras=["--map", "goldrush", "--wall-timeout-seconds", "0"]))
  @test parse_options(orchestration_args("train"; extras=["--map", "goldrush"])).wall_timeout_seconds ==
@@ -129,6 +134,7 @@ end
   @test all(match -> match.map == mixed ? match.train_player in (1, 3) :
                      match.train_player == 1, evaluation_schedule)
   @test all(match -> match.mode == "evaluate", evaluation_schedule)
+  @test sort([m.train_player for m in evaluation_schedule if m.map == mixed]) == [1, 1, 3, 3]
   mixture = parse_options(orchestration_args("evaluate"; data_dir,
    extras=["--map", duel, "--held-out-map", mixed, "--held-out-map", other_ai,
     "--checkpoint", joinpath(tempdir(), "policy"), "--training-mixture"]))
@@ -318,10 +324,104 @@ end
 
   write_log(paths.child_log, [terminal_line])
   rm(paths.ai_log)
-  @test [event["type"] for event in collect_result_events(paths)] == ["rollout_terminal"]
+  options = parse_options(orchestration_args("evaluate"; data_dir=root,
+   extras=["--held-out-map", match.map, "--checkpoint", "policy"]))
+  @test_throws ArgumentError require_match_result(options, match, paths, collect_result_events(paths),
+   nothing, nothing, 0.0, 1.0)
 
   write_log(paths.child_log, [incomplete_line])
   @test_throws ArgumentError require_rollout_terminal(collect_result_events(paths), match)
+ end
+end
+
+@testset "match receipts require actual decisions, completed updates and a persisted checkpoint" begin
+ mktempdir() do root
+  map = roster_map(root, "duel", ["computer", "computer"])
+  checkpoint = joinpath(root, "policy.jls")
+  options = parse_options(orchestration_args("train"; data_dir=root, matches=1,
+   extras=["--map", map, "--checkpoint", checkpoint]))
+  match = only(build_schedule(options))
+  player = match.train_player
+  paths = (; child_log=joinpath(root, "launcher.log"), ai_log=joinpath(root, "ai.jsonl"))
+  terminal = json_line("rollout_terminal"; match_id=match.match_id, mode=match.mode,
+   map=rollout_map_path(options, map), trainable_player=player, seed=match.seed, cycles=options.timeout_cycles,
+   outcome="timeout", kills=0, razings=0, gold=0, wood=0, units=1, buildings=1, total_units=1,
+   total_buildings=1, produced_units=0, completed_buildings=0, lost_units=0, lost_buildings=0)
+  function engine_result(headless, frames; cycles=options.timeout_cycles)
+   simulation = json_line("simulation_end"; headless, frames, cycles, elapsed_ms=1500, sync_hash=82, sync_seed=29)
+   write(paths.child_log, terminal, "\n", simulation, "\n")
+  end
+  engine_result(false, 100)
+  config = json_line("league_configuration"; mode="league", train_player=player, seed=match.seed,
+   checkpoint, checkpoint_loaded=true, update_count=7, snapshot_override=nothing, read_only=false,
+   action_selection=action_selection(options), training_temperature=options.training_temperature)
+  start = json_line("server_start"; port=match.port, timestamp=20.5)
+  assignment = json_line("league_assignment"; player, trainable=true)
+  episode = json_line("episode_finalized"; player, decisions=130, sequence=130, trained=true,
+   game_cycle=options.timeout_cycles, collected_steps=128, discarded_steps=2, terminal_collected=false)
+  update = json_line("ppo_update"; update_count=8, steps=128, duration_ms=8.5)
+  saved = json_line("checkpoint_saved"; checkpoint, update_count=8)
+  stop = json_line("server_stop")
+  write(checkpoint, "initial")
+  before = checkpoint_digest(checkpoint)
+  function result(receipts)
+   write(paths.ai_log, join(receipts, '\n'))
+   return last(require_match_result(options, match, paths, collect_result_events(paths),
+    before, nothing, 20.0, 2.0))
+  end
+  receipts = [config, start, assignment, episode, update, saved, stop]
+  @test_throws ArgumentError result(receipts) # Unchanged file despite a claimed save.
+  write(checkpoint, "updated")
+  metrics = result(receipts)
+  @test (metrics.updates_before, metrics.updates_after) == (7, 8)
+  @test (metrics.decisions_per_second, metrics.collected_steps_per_second) == (65, 64)
+  @test metrics.discarded_fraction == 2 / 130
+  @test !metrics.terminal_collected
+  @test metrics.startup_seconds == 0.5
+  @test !metrics.headless && metrics.frames == 100
+  options = merge(options, (; headless=true))
+  @test_throws ArgumentError result(receipts) # Silently ignored -H.
+  engine_result(true, 1)
+  @test_throws ArgumentError result(receipts)
+  engine_result(true, 0; cycles=1)
+  @test_throws ArgumentError result(receipts)
+  engine_result(true, 0)
+  simulation = result(receipts)
+  @test simulation.headless && simulation.frames == 0
+  @test (simulation.sync_hash, simulation.sync_seed) == (82, 29)
+  for absent in (config, assignment, episode, update, saved, stop)
+   @test_throws ArgumentError result(filter(!=(absent), receipts))
+  end
+  for bad in ("client_error", "ppo_update_failed", "logger_error")
+   @test_throws ArgumentError result([receipts[1:end-1]; json_line(bad); stop])
+  end
+  for (original, invalid) in (
+   (config, replace(config, "\"read_only\":false" => "\"read_only\":true")),
+   (episode, replace(episode, "\"decisions\":130" => "\"decisions\":0", "\"sequence\":130" => "\"sequence\":0")),
+   (episode, replace(episode, "\"game_cycle\":12000" => "\"game_cycle\":0")),
+   (update, replace(update, "\"steps\":128" => "\"steps\":129")),
+   (saved, replace(saved, "\"update_count\":8" => "\"update_count\":7")),
+  )
+   @test_throws ArgumentError result(replace(receipts, original => invalid))
+  end
+ end
+end
+
+@testset "coordinator sync uses a private runtime and leaves the installation alone" begin
+ mktempdir() do root
+  template = joinpath(root, "template")
+  installed = joinpath(template, "scripts", "ai.lua")
+  bundle = joinpath(template, "scripts", "ai", "war1gus")
+  mkpath(bundle)
+  write(joinpath(template, "war1data"), "extracted")
+  write(installed, "installed AI")
+  write(joinpath(template, "scripts", "wc1-config.lua"), "generated")
+  write(joinpath(bundle, "checkpoint.jls"), "private")
+  runtime = overlay_runtime(template, mkpath(joinpath(root, "stratagus")))
+  @test read(installed, String) == "installed AI"
+  @test read(joinpath(runtime, "scripts", "ai.lua")) == read(joinpath(ROOT, "scripts", "ai.lua"))
+  @test read(joinpath(runtime, "scripts", "wc1-config.lua"), String) == "generated"
+  @test !ispath(joinpath(runtime, "scripts", "ai", "war1gus"))
  end
 end
 
@@ -375,8 +475,18 @@ end
    "STRATAGUS_UNBUFFERED_STDIO", "WAR1GUS_AI_PORT"]) ⊆
         Set(keys(first_environment))
   @test first_environment["WAR1GUS_AI_SEED"] == string(schedule[1].seed)
+  @test first_environment["XDG_CONFIG_HOME"] != next_environment["XDG_CONFIG_HOME"]
   withenv("WAR1GUS_AI_BINARY" => nothing) do
-   @test ai_binary_path(train) == joinpath(dirname(train.rollout_config), "result", "bin", "War1gusAI")
+   local_launcher = merge(train, (; launcher=joinpath(data_dir, "war1gus")))
+   @test ai_binary_path(local_launcher) == joinpath(dirname(train.rollout_config), "result", "bin", "War1gusAI")
+   packaged = joinpath(data_dir, "War1gusAI")
+   symlink(first(Base.julia_cmd().exec), packaged)
+   @test ai_binary_path(local_launcher) == packaged
+  end
+  withenv("WAR1GUS_AI_READ_ONLY" => "1", "WAR1GUS_AI_COLLECT_DEMONSTRATIONS" => "1") do
+   child = child_environment(first_environment)
+   @test child["WAR1GUS_AI_READ_ONLY"] == "0"
+   @test child["WAR1GUS_AI_COLLECT_DEMONSTRATIONS"] == "0"
   end
   withenv("WAR1GUS_AI_BINARY" => joinpath(data_dir, "custom-ai")) do
    _, overrides, _ = build_match_command(train, schedule[1])
@@ -436,8 +546,14 @@ end
    @test child_environment(evaluation_environment)["WAR1GUS_ROLLOUT_FAST_FORWARD"] == "0"
    for (mode, selection) in (("train", ["--map", map]), ("evaluate", ["--held-out-map", held_out, "--checkpoint", frozen_policy]))
     options = parse_options(orchestration_args(mode; data_dir, extras=[selection; "--fast-forward"]))
-    _, overrides, _ = build_match_command(options, first(build_schedule(options)))
+    command, overrides, _ = build_match_command(options, first(build_schedule(options)))
     @test child_environment(overrides)["WAR1GUS_ROLLOUT_FAST_FORWARD"] == "1"
+    @test !("-H" in command.exec)
+    headless = parse_options(orchestration_args(mode; data_dir, extras=[selection; "--headless"]))
+    @test build_schedule(headless) == build_schedule(options)
+    command, overrides, _ = build_match_command(headless, first(build_schedule(headless)))
+    @test "-H" in command.exec
+    @test child_environment(overrides)["WAR1GUS_ROLLOUT_FAST_FORWARD"] == "0"
    end
   end
  end

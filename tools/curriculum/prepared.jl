@@ -281,23 +281,40 @@ function check_prepared_restore(args, ready, status, events, control)
     end
 end
 
-function check_prepared_evaluation(args, checkpoint_path, events, control)
-    model = parse_events(eachline(joinpath(args.output, "engine.model.jsonl")))
+function check_greedy_evaluation(args, checkpoint_path, events, log_name; require_terminal)
+    model = parse_events(eachline(joinpath(args.output, log_name)))
     greedy(e) = e["type"] == "league_configuration" && field(e, "snapshot_override") == checkpoint_path &&
-                field(e, "action_selection") == "greedy" && field(e, "read_only") === true
+                field(e, "checkpoint") == checkpoint_path && field(e, "checkpoint_loaded") === true &&
+                field(e, "train_player") == args.seat && field(e, "action_selection") == "greedy" &&
+                field(e, "read_only") === true
     request(e, kind) = e["type"] == "network_request" && field(e, "request_kind") == kind && field(e, "player") == args.seat
-    if !any(greedy, model) || !any(e -> request(e, "step"), model)
-        prefix = control ? "" : "fresh "
-        throw(ArgumentError("$(prefix)evaluation never queried the intended greedy checkpoint"))
+    if count(greedy, model) != 1 || count(e -> e["type"] == "league_configuration", model) != 1 ||
+       !any(e -> request(e, "step"), model)
+        throw(ArgumentError("evaluation never queried the intended greedy checkpoint"))
     end
-    control || return
-    sequence = count(e -> e["type"] == "war1gus-ai.action" && field(e, "player") == args.seat, events)
+    require_terminal || return
+    actions = [e for e in events if e["type"] == "war1gus-ai.action" && field(e, "player") == args.seat]
+    sequence = length(actions)
+    if args.scenario == "match"
+        decisions = (e for e in model if e["type"] == "decision_scores" && field(e, "player") == args.seat)
+        index = 0
+        for decision in decisions
+            index += 1
+            index <= sequence && field(decision, "sequence") == index - 1 &&
+                field(decision, "action_selection") == "greedy" && field(decision, "collectable") === false &&
+                field(decision, "selected") isa Int && decision["selected"] == field(actions[index], "candidate") ||
+                throw(ArgumentError("engine action does not match greedy decision $index"))
+        end
+        index == sequence || throw(ArgumentError("missing greedy decision receipts"))
+    end
     terminal(e) = e["type"] == "reward_decomposition" && field(e, "session_id") == args.seat &&
                   field(e, "sequence") == sequence && field(e, "terminal") === true
     finalized(e) = e["type"] == "episode_finalized" && field(e, "player") == args.seat &&
                    field(e, "sequence") == sequence && field(e, "trained") === false
-    if !any(e -> request(e, "end") && field(e, "sequence") == sequence, model) ||
-       !any(terminal, model) || !any(finalized, model) || last(model)["type"] != "server_stop"
+    if sequence == 0 || count(e -> request(e, "step"), model) != sequence ||
+       any(e -> field(e, "event") in ("invalid-selection", "terminal-delivery-failed"), events) ||
+       count(e -> request(e, "end") && field(e, "sequence") == sequence, model) != 1 ||
+       count(terminal, model) != 1 || count(finalized, model) != 1 || last(model)["type"] != "server_stop"
         throw(ArgumentError("evaluation model log lacks completed native-matched terminal proof"))
     end
 end
@@ -376,15 +393,14 @@ function run_prepared(args, config, checkpoint_path, checkpoint_before, runtime,
                checkpoint_digest(retained_save) != save_hash
                 throw(ArgumentError("checkpoint or native control save changed"))
             end
-            check_prepared_restore(args, ready, status, events, control)
-            args.mode == "evaluate" && check_prepared_evaluation(args, checkpoint_path, events, control)
         else
             checkpoint_digest(checkpoint_path) == checkpoint_before ||
                 throw(ArgumentError("input checkpoint changed during cancellation roundtrip"))
             checkpoint_digest(save) == save_hash || throw(ArgumentError("native save changed during model-only resume"))
-            args.mode == "evaluate" && check_prepared_evaluation(args, checkpoint_path, events, control)
-            check_prepared_restore(args, ready, status, events, control)
         end
+        check_prepared_restore(args, ready, status, events, control)
+        args.mode == "evaluate" && check_greedy_evaluation(args, checkpoint_path, events, "engine.model.jsonl";
+                                                          require_terminal=control)
         return prepared_report(args, config, checkpoint_before, events, preparation, user, control)
     catch err
         err isa Union{ArgumentError,SystemError,Base.IOError,ProcessFailedException} || rethrow()

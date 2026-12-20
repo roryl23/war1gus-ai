@@ -980,6 +980,9 @@ end
   @test isempty(partial.fragment)
   @test isnothing(partial.fragment_generation)
   @test War1gusAI.process_terminal!(trainer, during_update, UInt32(1), Int32(8), concurrent_terminal)
+  @test (training.decisions, training.submitted_steps) == (1, 1)
+  @test (partial.decisions, partial.submitted_steps) == (2, 0)
+  @test (during_update.decisions, during_update.submitted_steps) == (1, 0)
   War1gusAI.flush_trajectories!(trainer)
   @test trainer.update_count == 1
   @test trainer.policy_generation == 1
@@ -1112,7 +1115,9 @@ end
   @test !any(record -> occursin("\"type\":\"credit_assignment\"", record), records)
   @test !any(record -> occursin("\"type\":\"decision_scores\"", record), records)
   @test !any(record -> occursin("\"state\":[", record), records)
-  @test any(record -> occursin("\"type\":\"episode_finalized\"", record), records)
+  episode = War1gusAI.parse_json_object(only(filter(record -> occursin("\"type\":\"episode_finalized\"", record), records)))
+  @test episode["trained"] && episode["terminal_collected"]
+  @test (episode["decisions"], episode["collected_steps"], episode["discarded_steps"]) == (1, 1, 0)
  end
 end
 
@@ -1344,6 +1349,9 @@ end
    seed=49,
    train_player=UInt32(0),
   )
+  original = read(snapshot)
+  @test_throws ArgumentError War1gusAI._save_league_snapshot_locked!(forced)
+  @test read(snapshot) == original
   forced.update_count = 1
   lock(forced.lock) do
    War1gusAI._save_league_snapshot_locked!(forced)
@@ -1844,8 +1852,12 @@ end
   refined = joinpath(directory, "refined.jls")
   output_bytes = read(output)
   refinement = War1gusAI.fit_demonstrations!(corpus, output, refined;
-   epochs=1, batch_size=4, seed=53, learning_rate=0.001f0)
+   epochs=1, batch_size=4, seed=53, learning_rate=0.001f0, normalize_inputs=true)
   @test refinement.before.loss ≈ last(report.epochs).heldout.loss atol = 1f-4
+  # Inference receives unscaled observations, including the zero-entity case.
+  War1gusAI.load_policy_checkpoint!(refined, fitted, Flux.setup(War1gusAI._ppo_optimizer(), fitted))
+  @test War1gusAI._demonstration_metrics(fitted, War1gusAI.read_demonstrations(corpus)).loss ≈
+        last(refinement.epochs).heldout.loss atol=1f-5
   @test read(output) == output_bytes
   @test open(deserialize, refined).migration_source.version == 4
   plain_source = joinpath(directory, "current-v5.jls")

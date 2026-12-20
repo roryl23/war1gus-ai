@@ -262,6 +262,51 @@ the generated map. Native 128-tile cases with seeds 4300–4306 completed;
 seed 4300 measured 42 active entities across four players. These are scenario
 and teacher-path observations, not evidence of learned economy capability.
 
+### Train and evaluate basic match competence
+
+`competence.jl` runs two separate experiments from `scripts/ai/war1gus`.
+Use the project's Julia environment, the patched Stratagus engine with `-H`,
+the compiled model server, the matching War1gus launcher and an extracted
+runtime. Set `HOME` to a private directory and `TMPDIR` outside the checkout.
+Use new run directories; per-game native logs and corpora can consume several
+GB. For reproducible CPU fitting, use one Julia and BLAS thread.
+
+```sh
+export JULIA_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+julia --project=. competence.jl train "$DATA" "$ENGINE" "$AI_BINARY" \\
+  "$BASELINE" "$TRAIN_RUN"
+julia --project=. competence.jl evaluate "$DATA" "$ENGINE" "$AI_BINARY" \\
+  "$BASELINE" "$EVAL_RUN" "$TRAIN_RUN/candidate.jls" "$LAUNCHER" 32000
+```
+
+Training starts from a v7 PPO checkpoint. Eight teacher games produce the
+first fit. Twelve further games hand control from that policy to the teacher
+at different opening stages; only the teacher's verified corrections become
+labels. Forty additional teacher games vary the openings. The final fit
+starts again from the baseline using all 60 training games, never evaluation
+decisions. `first.json` and `candidate.json` record corpus sources, fit
+metrics and checkpoint hashes. The optional `offline_fit.jl --normalize-inputs
+true` used for the final fit estimates feature ranges on training rows only
+and folds the scales into the saved encoder weights. Inference and PPO still
+use ordinary unscaled v7 observations.
+
+Evaluation freezes both policies. Each plays 16 generated games: both races,
+all four seats, and both opponent types on the same eight unseen layouts
+(seeds 8340–8347). `baseline/results.json` and `candidate/results.json` link
+to native reports. The independent `progress.gates` require both resource
+deposits, two separate worker training completions, a finished farm and
+barracks, a trained footman/grunt, and damage to an enemy from an explicit
+attack. A command alone earns no credit. `complete` means all five in one
+game. Timeouts are not wins. A separate tournament on the held-out
+Middle Ground observer map plays each seat once against three frozen copies
+of the other checkpoint, then reverses the policies on the identical schedule.
+
+`comparison.json` marks a candidate eligible only after a complete victory for
+each race against each opponent type **and** a nonzero winning rate higher than
+the baseline's in the reversed tournament. This is a minimum gameplay gate,
+not a statistical strength estimate. No command installs a checkpoint, changes
+the source policy, or promotes on imitation accuracy.
+
 ### Generated four-player match trajectories
 
 `--scenario match` is a separate collection/evaluation path, not a capability
@@ -272,15 +317,14 @@ neutral mine and forest, and no seeded army or research. The seeded/reflected
 free-for-all rule makes every pair hostile after map loading (a queued Lua
 diplomacy request at map load is not enough). The selected seat uses
 `war1gus-ai`; by default the other three use the existing native
-`wc1-land-attack` AI, not teacher scripts or extra inference servers. For
-**collect --scenario match** only, `--opponent-ai passive` binds all three
-nonselected seats to the already registered `wc1-passive` AI instead. This
-changes training opponents, not the selected learner's inference or any
-heldout map/evaluation opponent. Passive AI does not issue its own build,
-harvest, or attack orders, but native unit reactions remain possible; do not
-interpret it as a replay of any frozen checkpoint. `--opponent-ai classic`
-is the default, including evaluation; passive is rejected for all other
-scenarios and modes. Race alternates by seat relative to the selected seat.
+`wc1-land-attack` AI, not teacher scripts or extra inference servers.
+Both `collect` and `evaluate` with `--scenario match` use the engine's `-H`
+simulation loop and require a matching zero-frame terminal receipt.
+`--opponent-ai passive` binds all three nonselected seats to `wc1-passive`
+instead. Its Lua script issues no orders, but native resource management,
+construction and unit reactions can still occur. It is not a frozen model.
+`--opponent-ai classic` remains the default; passive is rejected for all
+other scenarios and modes. Race alternates by seat relative to the selected seat.
 `--starting-workers` applies to all four forces. `--starting-roads 0` removes
 all four initial neutral road units without changing road construction rules;
 its default of 1 retains the original match opening and is the only setting
@@ -852,8 +896,8 @@ refresh the depot hash for the changed manifest and rebuild the application.
 
 When this repository is checked out as the War1gus AI submodule, run the game
 from the enclosing repository as described [above](#war1gus-build-and-launch-the-game).
-The coordinator needs the matching engine's `SetFastForwardCycle` binding,
-synchronous socket readiness and native typed unit-mode save/load support.
+The coordinator requires a matching engine with the `simulation_end` benchmark
+record, `-H` headless mode, and synchronous socket readiness.
 Building the AI alone cannot upgrade the engine.
 
 ```sh
@@ -870,9 +914,12 @@ resources relative to its current directory before processing `-d`; an
 absolute `-d` alone does not repair a launch from an unrelated cwd.
 
 Select `war1gus-ai` for a computer player. The game supplies its packaged
-server. The coordinator and `curriculum.jl` default to this repository's
-`result/bin/War1gusAI`; `curriculum.jl` also accepts `--binary` and `--engine`.
-Set `WAR1GUS_AI_BINARY` to override the executable for all three.
+server. The coordinator uses `War1gusAI` next to `--launcher` in the War1gus
+Nix build, falling back to `result/bin/War1gusAI` next to `rollout.lua` for
+standalone builds. `curriculum.jl` defaults to this repository's
+`result/bin/War1gusAI` and accepts `--binary` and `--engine`.
+Set `WAR1GUS_AI_BINARY` to override the executable for all three. Rebuild
+the server and launcher together before using the rollout coordinator.
 The child process starts only when an AI player needs it and closes when the
 game ends. `--train` enables online training; `--reset-train` deliberately
 removes the selected checkpoint and its sibling league before training.
@@ -929,22 +976,31 @@ background PPO updates.
 
 ## Rollout training
 
-The rollout coordinator runs repeatable unattended benchmark matches. By
-default, training and evaluation render normally. Add `--fast-forward` to opt
-into the engine's fast-forward display/event throttling after simulation starts:
-this favors simulation throughput at the cost of visible frame rate and input
-responsiveness. It still initializes SDL and is not a renderer-free headless
-engine. Neither mode changes game type, diplomacy, random seeds, or simulation
-steps.
+The rollout coordinator runs unattended benchmark matches. For both `train`
+and `evaluate`, choose one display mode:
+
+- **`--headless`** runs the native offline simulation (`-H`) without a window,
+  renderer, audio device, menu, or frame-rate synchronization. No display server
+  or SDL dummy drivers are needed. The engine still uses the extracted game
+  data, normal map scripts, pathfinding, visibility, combat and AI decisions.
+- `--fast-forward` keeps graphics and audio but throttles display and input.
+- Without either flag the benchmark renders normally.
+
+Use a matching launcher and engine. Headless scenarios need a Lua
+`CustomStartup` that starts a new offline map and stops it by trigger, not a
+menu, saved game or network session. The bundled `rollout.lua` does this.
+Changing display mode does not require a checkpoint reset.
 
 Each match trains one mutable policy seat and samples frozen opponents from a
 bounded snapshot league. Default map and child-seed schedules are reproducible.
-Each map rotates through its own shuffled computer-seat roster from the `.smp`
+In both modes, maps rotate in seeded order. Each map rotates through its own
+shuffled computer-seat roster from the `.smp`
 `DefinePlayerTypes` declaration, excluding explicit non-`war1gus-ai` assignments
 in its `.sms` setup. Observer and absent seats are never scheduled. Unsupported
 rosters and maps without eligible computer seats fail before checkpoint reset.
 Training must use `--workers 1`, because its checkpoint and league are shared
-mutable state.
+mutable state. Unset `WAR1GUS_AI_READ_ONLY` before training; the coordinator
+rejects a conflicting read-only setting before any reset.
 
 Rollout loss and the AI's defeat reward use the same survival rule as engine
 opponent counts: a player with no non-wall units is defeated even if owned walls
@@ -1020,13 +1076,12 @@ trial measurements are in
 `ai-training/temperature-experiment-iiY9ApEX/results.json`. The opt-in
 remains solely for reproducibility; the original mixture stays the default.
 
-The coordinator also refreshes those files in `--data-dir` before validating
-selected maps or resetting a checkpoint. Direct training and evaluation runs
-therefore do not require a separate build solely to sync changed scripts or
-maps. This step requires CMake and an extracted `war1data` directory. Because
-the sync writes into `--data-dir`, use a private copy of the extracted data for
-controlled comparisons; evaluation is read-only for checkpoint/opponent state,
-not for its runtime data directory.
+The coordinator treats `--data-dir` as an extracted template. It copies the
+runtime once per invocation to a temporary directory, then refreshes source
+Lua and maps there with CMake before validating maps or resetting a checkpoint.
+Allow space for one copy in `TMPDIR` outside the checkout. The launcher uses
+this copy, not the installed runtime, and each match has isolated preferences.
+Use relative map names to select maps in the synchronized copy.
 
 Set the War1gus data directory for your installation, then start a fresh
 coordinator run with the Forest observer map. The checkpoint and its sibling
@@ -1066,10 +1121,9 @@ its sibling `league/` directory.
 
 Evaluation does not update the selected checkpoint or opponent snapshot. Pin
 **both** `--checkpoint` and `--league-snapshot` to immutable files for a
-controlled comparison; the snapshot prevents league drift. Supply a private
-copy of extracted `war1data` as `--data-dir`, not the original installation:
-the coordinator synchronizes source-owned runtime scripts and maps there.
-Use a fresh copy and run directory for each checkpoint or variant. Evaluation
+controlled comparison; the snapshot prevents league drift. Keep pinned
+opponents outside the writable training league. Use a fresh run directory
+for each checkpoint or variant. Evaluation
 reports per-map outcomes, win rate, elimination time, exact production and loss
 counts, resource totals, and combat/asset efficiencies in its JSON Lines output.
 
@@ -1107,7 +1161,6 @@ WAR1GUS_DATA_DIR="$HOME/.local/share/stratagus/data.War1gus"
 : "${EVAL_OPPONENT:?Set EVAL_OPPONENT to an immutable opponent snapshot}"
 mkdir -p "$AI_ROOT/ai-evaluation/runs"
 EVALUATION_RUN_DIR="$(mktemp -d "$AI_ROOT/ai-evaluation/runs/$(date -u +%Y%m%dT%H%M%S)-XXXXXX")"
-cp -a "$WAR1GUS_DATA_DIR" "$EVALUATION_RUN_DIR/data"
 printf 'map\ttrain_player\tseed\n%s\t0\t904001\n%s\t1\t904002\n%s\t2\t904003\n%s\t3\t904004\n%s\t0\t904101\n%s\t1\t904102\n%s\t2\t904103\n%s\t3\t904104\n' \
   'maps/4-middle-ground-AI-Observer(5).smp' \
   'maps/4-middle-ground-AI-Observer(5).smp' \
@@ -1120,7 +1173,7 @@ printf 'map\ttrain_player\tseed\n%s\t0\t904001\n%s\t1\t904002\n%s\t2\t904003\n%s
 
 julia --project="$AI_ROOT" "$AI_ROOT/orchestrate.jl" evaluate --fast-forward \
   --launcher "$WAR1GUS_ROOT/result/bin/war1gus" \
-  --data-dir "$EVALUATION_RUN_DIR/data" \
+  --data-dir "$WAR1GUS_DATA_DIR" \
   --rollout-config "$AI_ROOT/rollout.lua" \
   --held-out-map 'maps/4-middle-ground-AI-Observer(5).smp' \
   --schedule "$EVALUATION_RUN_DIR/schedule.tsv" \
@@ -1132,7 +1185,7 @@ julia --project="$AI_ROOT" "$AI_ROOT/orchestrate.jl" evaluate --fast-forward \
   --output "$EVALUATION_RUN_DIR/evaluate.jsonl"
 ```
 The command above measures the default **greedy** deployment policy. For a
-separate exploratory diagnostic on a fresh private data copy and run root,
+separate exploratory diagnostic on a fresh run root,
 repeat it with `--training-mixture` after `evaluate` and a distinct JSONL
 output; never combine its outcomes with greedy evaluation.
 
@@ -1144,9 +1197,20 @@ ablations can likewise use explicit schedules with the same child seeds and
 seats, changing only the intended map treatment; start each isolated run
 from its own copy of the same checkpoint and pinned opponent snapshot.
 
-Both training and evaluation use normal rendering by default. Add
-`--fast-forward` to opt into display/event throttling. This choice is
-independent of checkpoint state; no `--reset` is needed to change it.
+For a short pipeline check, use `--headless` and `WAR1GUS_AI_TRAIN_DEVICE=cpu`.
+Train two matches against fresh state, then evaluate that checkpoint against the initial league
+snapshot on a fixed, seat-balanced schedule. The second match's
+`checkpoint_before_sha256` and `updates_before` must match the first match's
+`checkpoint_after_sha256` and `updates_after`. A short timeout can verify
+restoration and throughput, not strategic skill.
+
+For a parity check, replay the same greedy evaluation schedule and pinned
+policies with and without `--headless`. Compare each terminal result and
+`match_complete.performance.sync_hash` and `sync_seed` (the engine's end-of-game
+synchronization hash and RNG state). `frames` must be zero headless.
+`simulation_ms` measures the game loop including AI calls; `cycles_per_second`
+uses the entire match wall time. Asynchronous PPO updates can finish at
+different cycles, so independent training runs need not agree.
 
 `rollout_terminal` reports `produced_units` (successful training completions),
 `completed_buildings` (finished construction), `lost_units`, and
@@ -1237,10 +1301,20 @@ For coordinator runs, live files are under that invocation's run directory:
 - Each match has
   `$AI_ROOT/ai-training/runs/<run-id>/matches/<match-id>/ai.jsonl` (or the
   equivalent evaluation path) for AI JSON events.
-- Each match's `launcher.log` receives child launcher output. The coordinator
-  scans it for `rollout_terminal` records and that match's `ai.jsonl` for fatal
-  `error` records required to validate the match; it never re-emits parsed child
-  events as `child_stdout`.
+- Each match's `launcher.log` receives child launcher output. A successful
+  match requires a native terminal result, a matching model configuration,
+  decisions and finalization for each AI session, and clean server shutdown.
+  Training must persist completed PPO updates. Evaluation must leave the
+  checkpoint unchanged. A failed run exits nonzero; do not compare an
+  `evaluation_aggregate` with `complete=false` to a complete schedule.
+- `training_record` and `evaluation_record` contain native outcomes.
+  `match_complete.performance` reports wall time from launch through shutdown,
+  startup time to AI server readiness, cycles and all-seat decisions per wall
+  second, learner decisions, collected/discarded steps, PPO update timing,
+  update counts and checkpoint hashes. `episode_finalized.trained` means the
+  seat submitted steps, not that it received terminal credit. See
+  `terminal_collected` separately: an update in flight can exclude the last
+  decision. `collected_steps_per_second` counts only steps in completed updates.
 
 To follow logs for training match directories that already exist, run:
 

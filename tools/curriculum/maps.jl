@@ -383,7 +383,7 @@ function initial_map_context(scenario)
 
  local initialUnits, initialPlayers = {}, {}
  for _,slot in ipairs(GetUnits('any')) do
-    initialUnits[#initialUnits + 1] = '{"owner":' .. GetUnitVariable(slot,"Player")
+    initialUnits[#initialUnits + 1] = '{"slot":' .. slot .. ',"owner":' .. GetUnitVariable(slot,"Player")
        .. ',"ident":' .. string.format("%q",GetUnitVariable(slot,"Ident"))
        .. ',"x":' .. GetUnitVariable(slot,"PosX")
        .. ',"y":' .. GetUnitVariable(slot,"PosY")

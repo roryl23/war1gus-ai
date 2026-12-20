@@ -96,6 +96,10 @@ local function finish(outcome)
 
   terminal_emitted = true
   write_terminal(outcome)
+  -- GameMainLoop resets GameCycle before map cleanup. Send the last reward
+  -- from the same world as the result, before StopGame or another AI step.
+  local terminal = ({win = "victory", loss = "defeat"})[outcome] or outcome
+  War1gusAiFinishPlayer(rollout_player, terminal)
   if outcome == "win" then
     original_stop_game(GameVictory)
   elseif outcome == "loss" then

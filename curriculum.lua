@@ -2048,7 +2048,8 @@ function War1gusCurriculumInstall(config)
          player = config.player, rebalanced_stats = preferences.RebalancedStats})
       event('curriculum_end', {cycle = GameCycle, mode = config.mode, map = config.map,
          outcome = outcome})
-      if config.prefixCycles and config.prefixCycles > 0 then
+      if config.mode == 'evaluate' and config.scenario == 'match' or
+         config.prefixCycles and config.prefixCycles > 0 then
          War1gusAiFinishPlayer(config.player, outcome)
       end
       StopGame(GameQuitToMenu)

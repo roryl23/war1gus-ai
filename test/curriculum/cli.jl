@@ -14,8 +14,8 @@
    @test occursin(reason, read(diagnostic, String))
    @test !ispath(output)
   end
-  for (mode, scenario) in (("evaluate", "match"), ("collect", "economy"), ("repromote", "match"), ("combine", "match"))
-   reject([mode, "--scenario", scenario, "--opponent-ai", "passive"], "passive requires collect --scenario match")
+  for (mode, scenario) in (("evaluate", "economy"), ("collect", "economy"), ("repromote", "match"), ("combine", "match"))
+   reject([mode, "--scenario", scenario, "--opponent-ai", "passive"], "passive requires collect or evaluate --scenario match")
   end
   common = ["--cycles", "256", "--race", "human", "--seat", "0", "--seed", "5301", "--runtime", dir,
             "--engine", readable, "--binary", readable, "--reports", readable]
@@ -32,6 +32,9 @@
    reject(["collect"; "--scenario"; "match"; "--prefix-cycles"; "8"; common; "--checkpoint"; path], reason)
   end
   args = ["collect"; common; "--checkpoint"; readable; "--output"; output]
+  passive = C.parse_options(["evaluate"; args[2:end]; "--scenario=match"; "--opponent-ai=passive"])
+  @test C.scenario_config(passive)["opponentAiType"] == "passive"
+  @test passive.prefix_cycles == 0
   magic = C.scenario_config(C.parse_options([args; "--scenario=magic"; "--magic-spell"; "spell-slow"]))
   @test magic["magicActor"] == "unit-spider"
   @test magic["magicSourceActor"] == "unit-medivh"

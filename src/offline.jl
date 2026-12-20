@@ -204,10 +204,36 @@ function read_demonstrations(path::AbstractString)
  return samples
 end
 
-function _demonstration_batch(samples, indices)
+_demo_inputs(batch) = (batch.headers, batch.entities, batch.candidates)
+
+function _demonstration_batch(samples, indices, scales=nothing)
  steps = TrajectoryStep[TrajectoryStep(samples[index].observation, samples[index].selected,
   0.0f0, 0.0f0, 0.0f0, false, UInt32(0)) for index in indices]
- return _pack_ppo_batch(steps, Float32[], Float32[])
+ batch = _pack_ppo_batch(steps, Float32[], Float32[])
+ if !isnothing(scales)
+  for (matrix, scale) in zip(_demo_inputs(batch), scales)
+   matrix .*= scale
+  end
+ end
+ return batch
+end
+
+# A few units of supply or one occupied order can be tiny alongside one-hot
+# fields. Reparameterize the three input projections during supervised Adam
+# only. Never use the validation split to choose scales, or change the wire
+# features used by the game, PPO and existing checkpoints.
+function _demonstration_scales(training, batch_size)
+ scales = map(n -> zeros(Float32, n), (STATE_HEADER_WORDS, ENTITY_FEATURE_COUNT, CANDIDATE_FEATURE_COUNT))
+ for indices in Iterators.partition(eachindex(training), batch_size)
+  batch = _demonstration_batch(training, indices)
+  for (peak, matrix) in zip(scales, _demo_inputs(batch)), col in axes(matrix, 2), row in axes(matrix, 1)
+   peak[row] = max(peak[row], abs(matrix[row, col]))
+  end
+ end
+ for scale in scales, i in eachindex(scale)
+  scale[i] = iszero(scale[i]) ? 1f0 : clamp(inv(scale[i]), 0.25f0, 128f0)
+ end
+ return scales
 end
 
 function _catalog_loss(scores, offsets, actions)
@@ -244,12 +270,12 @@ function _supervised_loss(policy::AiPolicy, batch::PpoBatch)
  return _catalog_loss(scores, batch.candidate_offsets, batch.actions) / Float32(length(batch.actions))
 end
 
-function _demonstration_metrics(policy, samples; batch_size::Int=32)
+function _demonstration_metrics(policy, samples; batch_size::Int=32, scales=nothing)
  total_loss = 0.0
  correct = 0
  for start in 1:batch_size:length(samples)
   indices = start:min(start + batch_size - 1, length(samples))
-  batch = _demonstration_batch(samples, indices)
+  batch = _demonstration_batch(samples, indices, scales)
   scores = _packed_forward(policy, batch; actor_only=true)
   for i in eachindex(batch.actions)
    segment = @view scores[batch.candidate_offsets[i]:batch.candidate_offsets[i+1]-1]
@@ -382,7 +408,7 @@ end
 
 function fit_demonstrations!(corpus::AbstractString, source::AbstractString, destination::AbstractString;
  epochs::Int=3, batch_size::Int=32, seed::Integer=DEFAULT_RANDOM_SEED,
- learning_rate::Float32=1.0f-3, heldout_fraction::Float64=0.1)
+ learning_rate::Float32=1.0f-3, heldout_fraction::Float64=0.1, normalize_inputs::Bool=false)
  epochs > 0 && batch_size > 0 && 0 < heldout_fraction < 1 &&
   isfinite(learning_rate) && learning_rate > 0 || throw(ArgumentError("invalid offline fit options"))
  isfile(source) || throw(ArgumentError("explicit current-schema source checkpoint is required"))
@@ -395,22 +421,34 @@ function fit_demonstrations!(corpus::AbstractString, source::AbstractString, des
  rng = MersenneTwister(seed)
  training, validation = _demonstration_partition(samples, rng, heldout_fraction)
  sampler = _demonstration_sampler(training)
- optimizer = Flux.setup(Flux.Adam(learning_rate), policy)
  before = _demonstration_metrics(policy, validation; batch_size)
+ layers = (policy.header_encoder, policy.entity_encoder, policy.candidate_encoder)
+ scales = normalize_inputs ? _demonstration_scales(training, batch_size) : nothing
+ if normalize_inputs
+  for (layer, scale) in zip(layers, scales)
+   layer.weight ./= transpose(scale)
+  end
+ end
+ optimizer = Flux.setup(Flux.Adam(learning_rate), policy)
  history = NamedTuple[]
  for epoch in 1:epochs
   sampled = _sample_demonstrations(sampler, rng, length(training))
   for first_index in 1:batch_size:length(sampled)
    indices = @view sampled[first_index:min(first_index + batch_size - 1, length(sampled))]
-   batch = _demonstration_batch(training, indices)
+   batch = _demonstration_batch(training, indices, scales)
    result = Flux.withgradient(policy) do p
     _supervised_loss(p, batch)
    end
    isfinite(result.val) || throw(ArgumentError("offline training produced nonfinite loss"))
    Flux.update!(optimizer, policy, result.grad[1])
   end
-  push!(history, (epoch=epoch, train=_demonstration_metrics(policy, training; batch_size),
-   heldout=_demonstration_metrics(policy, validation; batch_size)))
+  push!(history, (epoch=epoch, train=_demonstration_metrics(policy, training; batch_size, scales),
+   heldout=_demonstration_metrics(policy, validation; batch_size, scales)))
+ end
+ if normalize_inputs
+  for (layer, scale) in zip(layers, scales)
+   layer.weight .*= transpose(scale)
+  end
  end
  # Keep the original PPO update count; supervised epochs are reported separately.
  save_policy_checkpoint!(destination, policy, Flux.setup(_ppo_optimizer(), policy),

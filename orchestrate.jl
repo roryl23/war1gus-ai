@@ -2,7 +2,9 @@
 # Standalone rollout coordinator.  It deliberately uses only Julia's standard library.
 
 using Random
+using SHA
 using Sockets
+const ROOT = abspath(joinpath(@__DIR__, "..", "..", ".."))
 include(joinpath(@__DIR__, "src", "training_temperature.jl"))
 include("tools/json.jl")
 include("tools/process.jl")
@@ -17,7 +19,7 @@ function parse_options(arguments::Vector{String})
  mode = first(arguments)
  mode in ("train", "evaluate") || throw(ArgumentError("mode must be train or evaluate"))
  values = Dict{Symbol,Any}(
-  :maps => String[], :held_out_maps => String[], :reset => false, :fast_forward => false,
+  :maps => String[], :held_out_maps => String[], :reset => false, :fast_forward => false, :headless => false,
   :training_mixture => false, :checkpoint => nothing, :league_snapshot => nothing,
   :schedule => nothing, :wall_timeout_seconds => DEFAULT_WALL_TIMEOUT_SECONDS,
  )
@@ -38,7 +40,7 @@ function parse_options(arguments::Vector{String})
    target = argument == "--map" ? :maps : :held_out_maps
    push!(values[target], arguments[index+1])
    index += 2
-  elseif argument in ("--reset", "--fast-forward", "--training-mixture")
+  elseif argument in ("--reset", "--fast-forward", "--headless", "--training-mixture")
    key = Symbol(replace(argument[3:end], '-' => '_'))
    values[key] && throw(ArgumentError("$argument may be supplied once"))
    values[key] = true
@@ -73,9 +75,15 @@ function parse_options(arguments::Vector{String})
  values[:timeout_cycles] > 0 || throw(ArgumentError("--timeout-cycles must be positive"))
  values[:wall_timeout_seconds] > 0 || throw(ArgumentError("--wall-timeout-seconds must be positive"))
  values[:seed] >= 0 || throw(ArgumentError("--seed must be nonnegative"))
+ values[:headless] && values[:fast_forward] &&
+  throw(ArgumentError("choose either --headless or --fast-forward, not both"))
  all(value -> !isempty(value), values[:maps]) || throw(ArgumentError("--map must not be empty"))
  all(value -> !isempty(value), values[:held_out_maps]) || throw(ArgumentError("--held-out-map must not be empty"))
+ for key in (:launcher, :data_dir, :output, :state_root, :checkpoint, :league_snapshot, :rollout_config, :schedule)
+  values[key] === nothing || (values[key] = abspath(values[key]))
+ end
  if mode == "train"
+  read_only_from_environment() && throw(ArgumentError("train conflicts with WAR1GUS_AI_READ_ONLY; unset it before training"))
   values[:training_mixture] && throw(ArgumentError("--training-mixture is evaluate-only"))
   isempty(values[:maps]) && throw(ArgumentError("train requires at least one --map"))
   values[:reset] && values[:checkpoint] === nothing &&
@@ -93,7 +101,7 @@ function parse_options(arguments::Vector{String})
   seed=values[:seed], output=values[:output],
   state_root=values[:state_root], checkpoint=values[:checkpoint],
   league_snapshot=values[:league_snapshot], schedule=values[:schedule], reset=values[:reset],
-  fast_forward=values[:fast_forward], training_mixture=values[:training_mixture],
+  fast_forward=values[:fast_forward], headless=values[:headless], training_mixture=values[:training_mixture],
   training_temperature, rollout_config=values[:rollout_config])
 end
 
@@ -210,19 +218,18 @@ function build_schedule(options)
  maps = options.mode == "train" ? options.maps : options.held_out_maps
  eligible_seats = [map_trainable_seats(options, map) for map in maps]
  explicit_rows = options.schedule === nothing ? nothing : read_explicit_schedule(options, maps, eligible_seats)
- map_order = options.mode == "train" ? shuffle(rng, collect(eachindex(maps))) : Int[]
- seat_orders = options.mode == "train" ? [shuffle(rng, seats) for seats in eligible_seats] : Vector{Int}[]
+ map_order = shuffle(rng, collect(eachindex(maps)))
+ seat_orders = [shuffle(rng, seats) for seats in eligible_seats]
  seat_counts = zeros(Int, length(maps))
  schedule = NamedTuple[]
  child_seeds = Set{Int}()
  for ordinal in 1:options.matches
   if explicit_rows === nothing
-   map_index = options.mode == "train" ? map_order[mod1(ordinal, length(map_order))] : rand(rng, eachindex(maps))
+   map_index = map_order[mod1(ordinal, length(map_order))]
    map = maps[map_index]
    seat_counts[map_index] += 1
-   seats = options.mode == "train" ? seat_orders[map_index] : eligible_seats[map_index]
-   seat = options.mode == "train" ? seats[mod1(seat_counts[map_index], length(seats))] :
-          seats[Int(mod(UInt(options.seed), UInt(length(seats))))+1]
+   seats = seat_orders[map_index]
+   seat = seats[mod1(seat_counts[map_index], length(seats))]
    child_seed = rand(rng, 1:typemax(Int32))
    while child_seed in child_seeds
     child_seed = rand(rng, 1:typemax(Int32))
@@ -260,7 +267,9 @@ training_league_dir(options) = joinpath(dirname(training_checkpoint(options)), "
 
 function ai_binary_path(options)
  path = get(ENV, "WAR1GUS_AI_BINARY", "")
- return isempty(path) ? joinpath(dirname(options.rollout_config), "result", "bin", "War1gusAI") : abspath(path)
+ isempty(path) || return abspath(path)
+ packaged = joinpath(dirname(options.launcher), "War1gusAI")
+ return isfile(packaged) ? packaged : joinpath(dirname(options.rollout_config), "result", "bin", "War1gusAI")
 end
 
 function reset_training_state!(options)
@@ -272,15 +281,19 @@ function reset_training_state!(options)
  return nothing
 end
 
-"""Build, but do not run, one launcher command and its isolated environment."""
+function action_selection(options)
+ options.mode == "evaluate" && return options.training_mixture ? "training_mixture" : "greedy"
+ return isnothing(options.training_temperature) ? "training_mixture" : "training_temperature"
+end
 
+"""Build, but do not run, one launcher command and its isolated environment."""
 function build_match_command(options, match)
  paths = match_paths(options, match)
  command = String[options.launcher]
  options.mode == "train" && push!(command, "--league-train")
  options.mode == "evaluate" && push!(command, "--league-evaluate")
- push!(command, "-b")
- append!(command, ["-d", options.data_dir, "-c", options.rollout_config])
+ options.headless && push!(command, "-H")
+ append!(command, ["-b", "-r", "-d", options.data_dir, "-c", options.rollout_config])
  checkpoint = options.mode == "train" ? training_checkpoint(options) : something(options.checkpoint, "")
  league_dir = joinpath(dirname(checkpoint), "league")
  environment = Dict{String,String}(
@@ -298,6 +311,13 @@ function build_match_command(options, match)
   "WAR1GUS_AI_LEAGUE_DIR" => league_dir,
   "WAR1GUS_AI_SNAPSHOT" => something(options.league_snapshot, ""),
   "WAR1GUS_AI_LOG_PATH" => paths.ai_log,
+  "WAR1GUS_AI_READ_ONLY" => options.mode == "evaluate" ? "1" : "0",
+  "WAR1GUS_AI_COLLECT_DEMONSTRATIONS" => "0",
+  "WAR1GUS_AI_PREFIX_CYCLES" => "0",
+  "WAR1GUS_DATA_DIR" => options.data_dir,
+  # The native launcher checks XDG_DATA_HOME/stratagus/data.War1gus before parsing -d.
+  "XDG_DATA_HOME" => dirname(dirname(options.data_dir)),
+  "XDG_CONFIG_HOME" => joinpath(paths.root, "config"),
   "XDG_STATE_HOME" => paths.xdg_state,
   "STRATAGUS_UNBUFFERED_STDIO" => "1",
   "WAR1GUS_AI_PORT" => string(match.port),
@@ -305,11 +325,8 @@ function build_match_command(options, match)
  if options.mode == "train" && !isnothing(options.training_temperature)
   environment["WAR1GUS_AI_TRAIN_TEMPERATURE"] = string(options.training_temperature)
  end
- if options.mode == "evaluate"
-  environment["WAR1GUS_AI_READ_ONLY"] = "1"
- end
  environment["WAR1GUS_AI_EVAL_TRAINING_MIXTURE"] = options.training_mixture ? "1" : "0"
- return Cmd(command), environment, paths
+ return Cmd(Cmd(command); dir=ROOT), environment, paths
 end
 
 json_line(type::AbstractString; fields...) = json_value((; type=type, fields...))
@@ -320,26 +337,34 @@ const TERMINAL_NUMERIC_FIELDS = (
  "produced_units", "completed_buildings", "lost_units", "lost_buildings",
 )
 
-function collect_events_of_type(lines, event_type::AbstractString)
+const AI_FAILURES = ("error", "client_error", "logger_error", "ppo_update_failed")
+const AI_RECEIPTS = (AI_FAILURES..., "league_configuration", "league_assignment", "server_start",
+                     "episode_finalized", "ppo_update", "checkpoint_saved", "server_stop")
+
+function collect_result_events(paths)
  events = Dict{String,Any}[]
- for line in lines
+ for line in eachline(paths.child_log)
   event = child_json_object(line)
   event === nothing && continue
-  event["type"] == event_type && push!(events, event)
+  if event["type"] in ("rollout_terminal", "simulation_end", "logger_error") ||
+     (event["type"] == "war1gus-ai.lifecycle" && event["event"] == "terminal-delivery-failed")
+   push!(events, event)
+  end
+ end
+ isfile(paths.ai_log) || return events
+ for line in eachline(paths.ai_log)
+  event = child_json_object(line)
+  event !== nothing && event["type"] in AI_RECEIPTS && push!(events, event)
  end
  return events
 end
 
-function collect_result_events(paths)
- events = collect_events_of_type(eachline(paths.child_log), "rollout_terminal")
- isfile(paths.ai_log) || return events
- append!(events, collect_events_of_type(eachline(paths.ai_log), "error"))
- return events
-end
-
 function require_rollout_terminal(events, match; expected_map::AbstractString=match.map)
- any(event -> get(event, "type", nothing) == "error", events) &&
-  throw(ArgumentError("AI server reported an error"))
+ for event in events
+  if event["type"] in AI_FAILURES || event["type"] == "war1gus-ai.lifecycle"
+   throw(ArgumentError("AI failure: $(get(event, "error", event))"))
+  end
+ end
 
  terminals = [
   event for event in events
@@ -362,6 +387,106 @@ function require_rollout_terminal(events, match; expected_map::AbstractString=ma
  all(field -> get(terminal, field, nothing) isa Number, TERMINAL_NUMERIC_FIELDS) ||
   throw(ArgumentError("rollout_terminal is missing a numeric metric"))
  return terminal
+end
+
+function one_receipt(events, kind, player=nothing)
+ receipt = nothing
+ for event in events
+  event["type"] == kind || continue
+  player === nothing || event["player"] == player || continue
+  isnothing(receipt) || throw(ArgumentError("duplicate $kind for $(something(player, "server"))"))
+  receipt = event
+ end
+ isnothing(receipt) && throw(ArgumentError("missing $kind for $(something(player, "server"))"))
+ return receipt
+end
+
+"""Reconcile compact, per-seat receipts with completed PPO work and the files on disk."""
+function match_performance(options, match, events, terminal, before, frozen, started, seconds)
+ training = options.mode == "train"
+ player = match.train_player
+ checkpoint = training ? training_checkpoint(options) : options.checkpoint
+ simulation = one_receipt(events, "simulation_end")
+ simulation["headless"] === options.headless && simulation["cycles"] == terminal["cycles"] &&
+  (options.headless ? simulation["frames"] == 0 : simulation["frames"] > 0) ||
+  throw(ArgumentError("engine mode, frame count or cycle does not match rollout"))
+ config = one_receipt(events, "league_configuration")
+ config["mode"] == (training ? "league" : "league_evaluate") &&
+  config["train_player"] == player && config["seed"] == match.seed &&
+  config["read_only"] === !training && config["action_selection"] == action_selection(options) &&
+  (isnothing(config["training_temperature"]) ? nothing : Float32(config["training_temperature"])) == options.training_temperature &&
+  config["checkpoint"] == checkpoint && config["checkpoint_loaded"] === !isnothing(before) &&
+  config["snapshot_override"] == options.league_snapshot ||
+  throw(ArgumentError("AI configuration does not match the scheduled policy, seed or mode"))
+ server = one_receipt(events, "server_start")
+ server["port"] == match.port || throw(ArgumentError("AI server used the wrong port"))
+ one_receipt(events, "server_stop")
+ last(events)["type"] == "server_stop" || throw(ArgumentError("AI server did not drain its events"))
+
+ decisions = 0
+ for episode in events
+  episode["type"] == "episode_finalized" || continue
+  seat = episode["player"]
+  assignment = one_receipt(events, "league_assignment", seat)
+  episode["decisions"] > 0 && episode["decisions"] == episode["sequence"] ||
+   throw(ArgumentError("no complete decision sequence for player $seat"))
+  if seat != player
+   assignment["trainable"] === false && episode["trained"] === false &&
+    (isnothing(options.league_snapshot) || assignment["snapshot"] == options.league_snapshot) ||
+    throw(ArgumentError("opponent $seat did not use the frozen policy"))
+  end
+  decisions += episode["decisions"]
+ end
+ for event in events
+  event["type"] == "league_assignment" && one_receipt(events, "episode_finalized", event["player"])
+ end
+ one_receipt(events, "league_assignment", player)["trainable"] === true ||
+  throw(ArgumentError("scheduled player did not use the main policy"))
+ learner = one_receipt(events, "episode_finalized", player)
+ if terminal["outcome"] == "timeout"
+  learner["game_cycle"] == terminal["cycles"] == options.timeout_cycles ||
+   throw(ArgumentError("timeout and final AI observation have different cycles"))
+ end
+
+ updates_before = config["update_count"]
+ updates = steps = 0
+ ppo_ms = 0.0
+ for event in events
+  event["type"] == "ppo_update" || continue
+  updates += 1
+  event["update_count"] == updates_before + updates && event["steps"] > 0 ||
+   throw(ArgumentError("missing or empty PPO update"))
+  steps += event["steps"]
+  ppo_ms += event["duration_ms"]
+ end
+ updates_after = updates_before + updates
+ isfile(checkpoint) || throw(ArgumentError("missing checkpoint after match: $checkpoint"))
+ after = checkpoint_digest(checkpoint)
+ if training
+  saved = one_receipt(events, "checkpoint_saved")
+  updates > 0 && saved["checkpoint"] == checkpoint && saved["update_count"] == updates_after && before != after ||
+   throw(ArgumentError("training did not persist completed PPO updates"))
+ elseif before != after || updates != 0 || any(e -> e["type"] == "checkpoint_saved", events)
+  throw(ArgumentError("read-only evaluation changed the policy"))
+ end
+ if !isnothing(frozen) && checkpoint_digest(options.league_snapshot) != frozen
+  throw(ArgumentError("pinned opponent changed during the match"))
+ end
+ attempted = training ? learner["decisions"] : 0
+ discarded = attempted - steps
+ learner["trained"] === training && learner["collected_steps"] == steps &&
+  learner["discarded_steps"] == discarded && discarded >= 0 ||
+  throw(ArgumentError("learner transitions do not match completed PPO updates"))
+ return (; wall_seconds=seconds, startup_seconds=server["timestamp"] - started,
+  headless=simulation["headless"], frames=simulation["frames"], simulation_ms=simulation["elapsed_ms"],
+  sync_hash=simulation["sync_hash"], sync_seed=simulation["sync_seed"],
+  cycles_per_second=terminal["cycles"] / seconds, decisions, decisions_per_second=decisions / seconds,
+  learner_decisions=learner["decisions"], collected_steps=steps, collected_steps_per_second=steps / seconds,
+  discarded_steps=discarded, discarded_fraction=training ? discarded / attempted : nothing,
+  terminal_collected=learner["terminal_collected"], ppo_updates=updates, ppo_duration_ms=ppo_ms,
+  mean_ppo_update_ms=training ? ppo_ms / updates : nothing, updates_before, updates_after,
+  checkpoint_loaded=config["checkpoint_loaded"], checkpoint_before_sha256=before,
+  checkpoint_after_sha256=after, snapshot_sha256=frozen)
 end
 
 number_field(record, field::String) = begin
@@ -451,6 +576,12 @@ function require_available_port(port::Int)
  return nothing
 end
 
+function require_match_result(options, match, paths, events, before, frozen, started, seconds)
+ isfile(paths.ai_log) || throw(ArgumentError("AI log missing: $(paths.ai_log)"))
+ result = require_rollout_terminal(events, match; expected_map=rollout_map_path(options, match.map))
+ return result, match_performance(options, match, events, result, before, frozen, started, seconds)
+end
+
 function run_one_match(options, match, output, output_lock)
  command, environment, paths = build_match_command(options, match)
  mkpath(dirname(paths.root))
@@ -460,7 +591,12 @@ function run_one_match(options, match, output, output_lock)
   mkpath(dirname(environment["WAR1GUS_AI_CHECKPOINT"]))
   mkpath(environment["WAR1GUS_AI_LEAGUE_DIR"])
  end
+ checkpoint = environment["WAR1GUS_AI_CHECKPOINT"]
+ before = isfile(checkpoint) ? checkpoint_digest(checkpoint) : nothing
+ frozen = isnothing(options.league_snapshot) ? nothing : checkpoint_digest(options.league_snapshot)
  emit!(output, output_lock, "match_start"; match_id=match.match_id, map=match.map, mode=match.mode, command=command.exec)
+ started = time()
+ start_ns = time_ns()
  timed_out = false
  status = 1
  launch_error = nothing
@@ -472,6 +608,7 @@ function run_one_match(options, match, output, output_lock)
    launch_error = sprint(showerror, error)
   end
  end
+ seconds = (time_ns() - start_ns) / 1e9
  if timed_out
   reason = "launcher and descendants exceeded $(options.wall_timeout_seconds)s wall-clock limit"
   emit!(output, output_lock, "child_timeout"; match_id=match.match_id, timeout_seconds=options.wall_timeout_seconds,
@@ -480,14 +617,14 @@ function run_one_match(options, match, output, output_lock)
  end
  events = collect_result_events(paths)
  if status != 0 || launch_error !== nothing
-  ai_errors = [string(get(event, "error", event)) for event in events if get(event, "type", nothing) == "error"]
+  ai_errors = [string(get(event, "error", event)) for event in events if event["type"] in AI_FAILURES]
   reason = something(launch_error, isempty(ai_errors) ? "launcher exited with code $status" : join(ai_errors, "; "))
   emit!(output, output_lock, "child_failure"; match_id=match.match_id, exit_code=status,
    error=reason, log_path=paths.child_log)
   throw(ErrorException("launcher failed for $(match.match_id): $reason"))
  end
- terminal = try
-  require_rollout_terminal(events, match; expected_map=rollout_map_path(options, match.map))
+ terminal, performance = try
+  require_match_result(options, match, paths, events, before, frozen, started, seconds)
  catch error
   emit!(output, output_lock, "result_failure"; match_id=match.match_id, error=sprint(showerror, error), log_path=paths.child_log)
   rethrow()
@@ -496,33 +633,33 @@ function run_one_match(options, match, output, output_lock)
  evaluation = Dict{String,Any}[]
  if options.mode == "evaluate"
   push!(evaluation, terminal)
-  emit!(output, output_lock, "evaluation_record"; match_id=match.match_id, record=terminal)
  end
- emit!(output, output_lock, "match_complete"; match_id=match.match_id, log_path=paths.child_log)
+ record_type = options.mode == "evaluate" ? "evaluation_record" : "training_record"
+ emit!(output, output_lock, record_type; match_id=match.match_id, record=terminal)
+ emit!(output, output_lock, "match_complete"; match_id=match.match_id, log_path=paths.child_log, performance)
  return evaluation
 end
 
 function validate_runtime_paths(options)
  isfile(options.launcher) && isexecutable(options.launcher) || throw(ArgumentError("--launcher must name an executable file"))
- isdir(options.data_dir) || throw(ArgumentError("--data-dir must name a directory"))
+ isfile(joinpath(options.data_dir, "war1data")) || throw(ArgumentError("--data-dir must contain extracted war1data"))
  isfile(options.rollout_config) || throw(ArgumentError("--rollout-config must name a file"))
  binary = ai_binary_path(options)
  isfile(binary) && isexecutable(binary) || throw(ArgumentError("compiled War1gus AI is not executable: $binary"))
  if options.mode == "evaluate"
   isfile(options.checkpoint) || throw(ArgumentError("--checkpoint must name a file for evaluation"))
-  options.league_snapshot === nothing || isfile(options.league_snapshot) ||
-   throw(ArgumentError("--league-snapshot must name a file"))
  end
- return nothing
-end
-
-function sync_runtime_files(options)
- source_dir = abspath(joinpath(@__DIR__, "..", "..", ".."))
- data_dir = abspath(options.data_dir)
- try
-  sync_runtime(source_dir, data_dir)
- catch error
-  throw(ErrorException("runtime sync failed for --data-dir $(options.data_dir): $(sprint(showerror, error))"))
+ if !isnothing(options.league_snapshot)
+  snapshot = options.league_snapshot
+  isfile(snapshot) || throw(ArgumentError("--league-snapshot must name a file"))
+  if options.mode == "train"
+   checkpoint = training_checkpoint(options)
+   league = training_league_dir(options)
+   if snapshot == checkpoint || (isfile(checkpoint) && samefile(snapshot, checkpoint)) ||
+      (options.reset && isdir(league) && startswith(realpath(snapshot), realpath(league) * "/"))
+    throw(ArgumentError("training would overwrite or reset the pinned opponent"))
+   end
+  end
  end
  return nothing
 end
@@ -538,7 +675,13 @@ end
 function run_orchestration(options; output_created=Ref(false))
  ispath(options.output) && throw(ArgumentError("output already exists; use a fresh run path: $(options.output)"))
  validate_runtime_paths(options)
- sync_runtime_files(options)
+ return mktempdir(; prefix="war1gus-rollout-") do home
+  runtime = overlay_runtime(options.data_dir, mkpath(joinpath(home, "stratagus")))
+  run_schedule(merge(options, (; data_dir=runtime)), output_created)
+ end
+end
+
+function run_schedule(options, output_created)
  validate_selected_maps(options)
  schedule = build_schedule(options)
  for match in schedule
@@ -563,10 +706,10 @@ function run_orchestration(options; output_created=Ref(false))
     output, output_lock, "schedule";
     match_id=match.match_id, map=match.map, train_player=match.train_player,
     seed=string(match.seed), port=match.port, mode=match.mode,
-    action_selection=options.mode == "evaluate" ?
-                     (options.training_mixture ? "training_mixture" : "greedy") :
-                     (isnothing(options.training_temperature) ? "training_mixture" : "training_temperature"),
-    training_temperature=options.training_temperature,
+    action_selection=action_selection(options), training_temperature=options.training_temperature,
+    headless=options.headless, fast_forward=options.fast_forward, timeout_cycles=options.timeout_cycles,
+    checkpoint=options.mode == "train" ? training_checkpoint(options) : options.checkpoint,
+    league_snapshot=options.league_snapshot,
    )
   end
   queue = Channel{Any}(length(schedule))
@@ -592,7 +735,8 @@ function run_orchestration(options; output_created=Ref(false))
   foreach(wait, workers)
   if options.mode == "evaluate"
    metrics = aggregate_evaluation(evaluation)
-   emit!(output, output_lock, "evaluation_aggregate"; metrics=metrics, action_selection=options.training_mixture ? "training_mixture" : "greedy")
+   emit!(output, output_lock, "evaluation_aggregate"; metrics=metrics, action_selection=action_selection(options),
+    complete=isempty(failures))
   end
   emit!(output, output_lock, "orchestration_complete"; mode=options.mode, matches=length(schedule), failures=length(failures))
  end

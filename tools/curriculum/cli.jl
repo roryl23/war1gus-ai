@@ -13,7 +13,7 @@ Collect/evaluate require --race human|orc --seat 0..3 --seed N --runtime DIR --c
   --size 64|128 --cycles N                Defaults: 64, 96000 (minimum 256 cycles)
   --gold N --wood N --starting-workers N   Workers: 1..16 (default 3)
   --starting-roads 0|1                    Match only (default 1)
-  --opponent-ai classic|passive            Passive only for match collection
+  --opponent-ai classic|passive            Match opponents (default classic)
   --prefix-cycles N                       Match collection: model before teacher handoff
   --magic-spell ID --magic-actor ID --magic-preference manual|auto
   --control-key KEY                       Exact owned-actor capability for control
@@ -75,7 +75,8 @@ function parse_options(argv)
  require_option(a.opponent_ai in ("classic", "passive"), "unknown --opponent-ai")
  require_option(a.magic_preference in ("manual", "auto"), "unknown --magic-preference")
  match_collection = mode == "collect" && a.scenario == "match"
- require_option(a.opponent_ai != "passive" || match_collection, "--opponent-ai passive requires collect --scenario match")
+ require_option(a.opponent_ai != "passive" || (mode in ("collect", "evaluate") && a.scenario == "match"),
+                "--opponent-ai passive requires collect or evaluate --scenario match")
  require_option(a.prefix_cycles == 0 || a.prefix_cycles > 0 && match_collection,
                 "--prefix-cycles must be >=0; positive values require collect --scenario match")
  if mode in ("combine", "repromote")
@@ -172,6 +173,15 @@ function scenario_config(a)
  return config
 end
 
+function scenario_inputs(a)
+ config = scenario_config(a)
+ before = checkpoint_digest(a.checkpoint)
+ mkpath(dirname(a.output))
+ mkdir(a.output)
+ mkdir(joinpath(a.output, "state"))
+ return config, before
+end
+
 function dispatch(a)
  if a.mode == "combine"
   result = combine(a.reports, a.output)
@@ -181,14 +191,11 @@ function dispatch(a)
   println(json_value(repromote(a.reports, a.output)))
   return 0
  end
- config = scenario_config(a)
- before = checkpoint_digest(a.checkpoint)
- mkpath(dirname(a.output))
- mkdir(a.output)
- mkdir(joinpath(a.output, "state"))
+ config, before = scenario_inputs(a)
  a.scenario == "cancellation" && return run_cancellation(a, config, a.checkpoint, before)
  a.scenario == "control" && return run_control(a, config, a.checkpoint, before)
- return run_scenario(a, config, before)
+ println(json_value(run_scenario(a, config, before)))
+ return 0
 end
 
 function main(argv=ARGS)

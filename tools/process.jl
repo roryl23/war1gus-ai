@@ -1,3 +1,27 @@
+checkpoint_digest(path) = bytes2hex(open(sha256, path))
+
+# Keep the extracted installation read-only. The model and checkpoint are
+# external to the runtime; don't copy an installed AI bundle or its run history.
+function overlay_runtime(source, directory)
+ target = joinpath(directory, "data.War1gus")
+ function copy_tree(relative)
+  mkdir(joinpath(target, relative))
+  for name in readdir(joinpath(source, relative); sort=false)
+   path = joinpath(relative, name)
+   path == joinpath("scripts", "ai", "war1gus") && continue
+   src = joinpath(source, path)
+   if !islink(src) && isdir(src) && path in ("scripts", joinpath("scripts", "ai"))
+    copy_tree(path)
+   else
+    cp(src, joinpath(target, path); follow_symlinks=false)
+   end
+  end
+ end
+ copy_tree("")
+ sync_runtime(ROOT, target)
+ return target
+end
+
 function child_environment(overrides::AbstractDict{String,String})::Dict{String,String}
  environment = Dict{String,String}(ENV)
  delete!(environment, "LD_LIBRARY_PATH")

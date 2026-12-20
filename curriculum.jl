@@ -21,6 +21,8 @@ include("tools/curriculum/promotion.jl")
 include("tools/curriculum/runtime.jl")
 include("tools/curriculum/prepared.jl")
 include("tools/curriculum/cli.jl")
+include("tools/curriculum/progress.jl")
+include("tools/curriculum/league.jl")
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

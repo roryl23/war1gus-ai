@@ -849,8 +849,9 @@ function _validate_checkpoint_payload(payload, fresh_optimizer_state)::Nothing
 end
 
 function load_policy_checkpoint!(path::AbstractString, policy::AiPolicy, fresh_optimizer_state)
- isfile(path) || return (update_count=0, optimizer_state=fresh_optimizer_state)
- return _restore_policy_checkpoint!(open(deserialize, path), policy, fresh_optimizer_state)
+ isfile(path) || return (update_count=0, optimizer_state=fresh_optimizer_state, loaded=false)
+ restored = _restore_policy_checkpoint!(open(deserialize, path), policy, fresh_optimizer_state)
+ return (; restored..., loaded=true)
 end
 
 function _restore_policy_checkpoint!(payload, policy::AiPolicy, fresh_optimizer_state)
@@ -907,11 +908,13 @@ mutable struct ClientSession
  trainable::Bool
  frozen_policy::Union{Nothing,AiPolicy}
  finalized::Bool
+ decisions::Int
+ submitted_steps::Int
  workspace::InferenceWorkspace
 end
 
 ClientSession() = ClientSession(
- nothing, TrajectoryStep[], nothing, nothing, nothing, true, nothing, false, InferenceWorkspace(),
+ nothing, TrajectoryStep[], nothing, nothing, nothing, true, nothing, false, 0, 0, InferenceWorkspace(),
 )
 
 struct PpoWorkerFailure
@@ -971,13 +974,6 @@ function _train_player_from_environment()::UInt32
  return UInt32(parsed)
 end
 
-function read_only_from_environment()::Bool
- value = lowercase(strip(get(ENV, "WAR1GUS_AI_READ_ONLY", "")))
- value in ("", "0", "false", "no", "off") && return false
- value in ("1", "true", "yes", "on") && return true
- throw(ArgumentError("WAR1GUS_AI_READ_ONLY must be a boolean value"))
-end
-
 function league_directory_from_environment(checkpoint_path::AbstractString)::String
  configured = strip(get(ENV, "WAR1GUS_AI_LEAGUE_DIR", ""))
  return isempty(configured) ? joinpath(dirname(checkpoint_path), "league") : configured
@@ -1019,6 +1015,10 @@ function _write_league_snapshot!(
  directory = league_directory(trainer)
  mkpath(directory)
  path = joinpath(directory, "snapshot-$(lpad(update_count, 10, '0')).jls")
+ pinned = trainer.league_snapshot_override
+ if !isnothing(pinned) && isfile(path) && samefile(path, pinned)
+  throw(ArgumentError("refusing to overwrite the pinned league opponent: $pinned"))
+ end
  save_policy_checkpoint!(path, policy, optimizer_state, update_count)
  return path
 end
@@ -1219,7 +1219,9 @@ function create_trainer(
   end
   log_event(
    "league_configuration";
-   mode=String(mode),
+   mode=String(mode), seed=Int(seed),
+   checkpoint=abspath(selected_path), checkpoint_loaded=restored.loaded,
+   update_count=restored.update_count, training_temperature=selected_temperature,
    train_player=Int(train_player),
    directory=selected_league_path,
    snapshot_override=selected_override,
@@ -1255,6 +1257,7 @@ function save_checkpoint!(trainer::OnlineTrainer)::Nothing
    return snapshot_policy, snapshot_optimizer, trainer.update_count
   end
   save_policy_checkpoint!(trainer.checkpoint_path, policy, optimizer_state, update_count)
+  log_event("checkpoint_saved"; checkpoint=abspath(trainer.checkpoint_path), update_count)
  end
  return nothing
 end
@@ -1509,6 +1512,7 @@ function _submit_fragment_locked!(
  session.fragment_generation == trainer.policy_generation ||
   throw(ArgumentError("trajectory fragment crossed a PPO policy generation"))
  push!(trainer.pending_fragments, TrajectoryFragment(copy(session.fragment), bootstrap_value, terminal))
+ session.submitted_steps += length(session.fragment)
  empty!(session.fragment)
  session.fragment_generation = nothing
  _schedule_pending_update_locked!(trainer)
@@ -1648,6 +1652,7 @@ function process_step!(
    trainer.policy_generation, collectable,
   )
   session.last_sequence = sequence
+  session.decisions += 1
   return action
  end
 end
@@ -1672,9 +1677,10 @@ function process_terminal!(
   end
   previous = session.previous
   training = _training_session(trainer, session)
-  if !isnothing(previous) && training && previous.collectable &&
-     previous.policy_generation == trainer.policy_generation &&
-     !_worker_busy_locked(trainer)
+  terminal_collected = !isnothing(previous) && training && previous.collectable &&
+                       previous.policy_generation == trainer.policy_generation &&
+                       !_worker_busy_locked(trainer)
+  if terminal_collected
    _discard_stale_fragment_locked!(trainer, session)
    push!(
     session.fragment,
@@ -1694,7 +1700,12 @@ function process_terminal!(
   session.previous = nothing
   session.last_sequence = nothing
   session.finalized = true
-  log_event("episode_finalized"; player=Int(player_of(state)), sequence, reward, trained=training)
+  log_event(
+   "episode_finalized"; player=Int(player_of(state)), sequence, reward, game_cycle=Int(state[4]),
+   decisions=session.decisions, trained=session.submitted_steps > 0,
+   collected_steps=session.submitted_steps, terminal_collected,
+   discarded_steps=training ? session.decisions - session.submitted_steps : 0,
+  )
   return true
  end
 end
