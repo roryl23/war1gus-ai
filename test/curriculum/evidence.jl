@@ -195,10 +195,10 @@ end
             historical = evaluate([obj(type="war1gus-ai.demonstration", state=[3, 0], cycle=128)])
             @test historical["learning_contract"] === nothing
             contract = MANIFEST["learning_contract"]
-            names = ("state_protocol", "header_words", "entity_words", "entity_features",
+            names = ("state_protocol", "header_words", "header_features", "entity_words", "entity_features",
                      "candidate_words", "candidate_features", "catalog_version", "policy_version",
                      "checkpoint_version")
-            @test map(name -> contract[name], names) == (5, 22, 19, 64, 13, 115, 10, 5, 7)
+            @test map(name -> contract[name], names) == (5, 22, 38, 19, 64, 13, 131, 10, 6, 8)
             current = evaluate(Dict{String,Any}[]; learning_contract=contract)
             @test current["learning_contract"] == contract
         end

@@ -12,6 +12,13 @@
         end
         sources = Competence.replay_sources(root)
         @test all(path -> C.read_artifact(io -> read(io, String), path) == "training\n", sources)
+        for (group, cases) in pairs(Competence.transfer_rounds()), case in cases
+            dir = mkpath(joinpath(root, String(group), Competence.game_name(case...)))
+            write(joinpath(dir, "demonstrations.jsonl"), "refinement\n")
+        end
+        transfer = Competence.replay_sources(root, Competence.transfer_rounds())
+        @test all(path -> read(path, String) == "refinement\n", transfer)
+        @test length(union(sources, transfer)) == 100
         rm(candidate * ".zst")
         @test_throws ArgumentError Competence.replay_sources(root)
     end
@@ -22,6 +29,12 @@ end
     training = Set(c[3] for rounds in (Competence.initial_rounds(), Competence.transfer_rounds())
                    for cases in rounds for c in cases)
     @test all(c -> c[3] ∉ training, fixtures)
+    development = Competence.development_fixtures()
+    @test all(c -> c[3] ∉ training, development)
+    @test isdisjoint(getindex.(development, 3), getindex.(fixtures, 3))
+    @test Set((c[1], c[4], c[5]) for c in development) ==
+          Set((r, ai, start) for r in ("human", "orc") for (ai, start) in
+              (("classic", :standard), ("passive", :roadless)))
     for side in ("human", "orc")
         starts(label) = sort([f[2:4] for f in fixtures if f[1] == side && f[5] == label])
         @test starts(:standard) == starts(:roadless)

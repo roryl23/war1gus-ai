@@ -445,6 +445,20 @@ function cancellation_context(data, events, path)
     return ready, batches
 end
 
+# v7 and v8 recorded the same state and menus. Accept only the exact archived
+# contract, not a report assembled from compatible-looking individual fields.
+const V7_LEARNING_CONTRACT = obj(state_protocol=5, header_words=22, entity_words=19,
+                                entity_features=64, candidate_words=13, candidate_features=115,
+                                catalog_version=10, policy_version=5, checkpoint_version=7)
+
+function compatible_learning_contract(contract, identity)
+    contract isa AbstractDict && all(value -> value isa Int, values(contract)) &&
+        (contract == MANIFEST["learning_contract"] || contract == V7_LEARNING_CONTRACT) || return false
+    version = contract["checkpoint_version"]
+    return isnothing(identity) || (identity isa AbstractDict &&
+        field(identity, "required_checkpoint_version", version) === version)
+end
+
 function repromote(reports, output)
     if ispath(output) || isempty(reports) || length(Set(basename(dirname(p)) for p in reports)) != length(reports)
         throw(ArgumentError("re-promotion requires original distinct run directories and a new output directory"))
@@ -453,25 +467,27 @@ function repromote(reports, output)
     sources = map(reports) do path
         data = read_capability_report(path)
         events = field(data, "events")
+        learning_contract = field(data, "learning_contract")
         if field(data, "schema") != 1 || field(data, "mode") != "collect" || field(data, "completed") !== true ||
-           field(data, "learning_contract") != MANIFEST["learning_contract"] || !haskey(MANIFEST["normal_races"], field(data, "race")) ||
-           !(events isa AbstractVector) || any(execution_dropped, events)
+           !compatible_learning_contract(learning_contract, field(data, "model_identity")) ||
+           !haskey(MANIFEST["normal_races"], field(data, "race")) || !(events isa AbstractVector) ||
+           any(execution_dropped, events)
             throw(ArgumentError("source is not a complete real-engine collection: $path"))
         end
         handoff_index = validate_prefix_collection(data, events, path)
         prepared, executed_batches = cancellation_context(data, events, path)
-        (; path, events, race=data["race"], handoff_index, prepared, executed_batches)
+        (; path, events, race=data["race"], learning_contract, handoff_index, prepared, executed_batches)
     end
     mkpath(output)
     return map(sources) do source
-        (; path, events, race, handoff_index, prepared, executed_batches) = source
+        (; path, events, race, learning_contract, handoff_index, prepared, executed_batches) = source
         target = joinpath(output, basename(dirname(path)))
         mkdir(target)
         suffix = endswith(path, ".zst") ? ".zst" : ""
         count = promote_corpus(events, joinpath(target, "demonstrations.jsonl" * suffix), race;
                                prepared, executed_batches, handoff_index)
         record = obj(; source=realpath(path), source_sha256=checkpoint_digest(path), race,
-                     promoted_records=count, learning_contract=MANIFEST["learning_contract"])
+                     promoted_records=count, learning_contract)
         write_json(joinpath(target, "promotion.json" * suffix), record)
         record
     end
@@ -486,11 +502,10 @@ function combine(reports, output)
             throw(ArgumentError("not a model-only engine capability result: $path"))
         end
         contract = field(data, "learning_contract")
-        if !isnothing(contract) && contract != MANIFEST["learning_contract"]
+        identity = field(data, "model_identity")
+        if !isnothing(contract) && !compatible_learning_contract(contract, identity)
             throw(ArgumentError("result has incompatible learning contract: $path"))
         end
-        isnothing(learning_contract) && (learning_contract = contract)
-        identity = field(data, "model_identity")
         if !(identity isa AbstractDict) || !(field(identity, "checkpoint_sha256") isa AbstractString) ||
            length(identity["checkpoint_sha256"]) != 64 || field(identity, "selection") != "greedy" ||
            field(identity, "mode") != "league-evaluate" || field(identity, "read_only") !== true ||
@@ -500,8 +515,9 @@ function combine(reports, output)
         end
         if isnothing(model_identity)
             model_identity = identity
-        elseif identity != model_identity
-            throw(ArgumentError("results evaluate different checkpoint or inference settings: $path"))
+            learning_contract = contract
+        elseif identity != model_identity || contract != learning_contract
+            throw(ArgumentError("results evaluate different checkpoint, learning contract or inference settings: $path"))
         end
         for key in field(data, "proved", ())
             push!(get!(Vector{String}, sources, key), path)

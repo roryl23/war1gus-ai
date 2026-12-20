@@ -4,13 +4,14 @@
   "learning_contract": {
     "state_protocol": 5,
     "header_words": 22,
+    "header_features": 38,
     "entity_words": 19,
     "entity_features": 64,
     "candidate_words": 13,
-    "candidate_features": 115,
+    "candidate_features": 131,
     "catalog_version": 10,
-    "policy_version": 5,
-    "checkpoint_version": 7
+    "policy_version": 6,
+    "checkpoint_version": 8
   },
   "normal_races": {
     "human": {

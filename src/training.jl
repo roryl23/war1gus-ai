@@ -31,7 +31,7 @@ function _pack_ppo_batch(
   total_entities += length(step.observation.entities)
   total_candidates += length(step.observation.candidates)
  end
- headers = Matrix{Float32}(undef, STATE_HEADER_WORDS, count)
+ headers = Matrix{Float32}(undef, HEADER_FEATURE_COUNT, count)
  entities = Matrix{Float32}(undef, ENTITY_FEATURE_COUNT, total_entities)
  candidates = Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, total_candidates)
  entity_offsets = Vector{Int}(undef, count + 1)
@@ -58,13 +58,13 @@ function _pack_ppo_batch(
   entity_offsets[index] = next_entity
   first_waits[index] = candidate_kind(first(observation.candidates)) == 0
   candidate_offsets[index] = next_candidate
-  _feature_column!(headers, index, _header_features(observation.header))
+  _feature_column!(headers, index, _header_features(observation))
   _entity_columns!(entities, next_entity, observation.entities)
   next_entity += length(observation.entities)
   skip_wait = first_waits[index] && length(observation.candidates) > 1
   weight_sum = 0.0f0
   for (local_index, candidate) in enumerate(observation.candidates)
-   _candidate_features!(@view(candidates[:, next_candidate]), candidate)
+   _candidate_features!(@view(candidates[:, next_candidate]), candidate, observation)
    weight = _training_exploration_weight(candidate)
    exploration_weights[next_candidate] = weight
    if !skip_wait || local_index > 1

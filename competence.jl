@@ -7,13 +7,16 @@ include("orchestrate.jl")
 end
 import .Curriculum as C
 using .Curriculum: obj, write_json, checkpoint_digest, require_option
-if abspath(PROGRAM_FILE) == (@__FILE__) && !isempty(ARGS) && first(ARGS) in ("train", "refine")
+if abspath(PROGRAM_FILE) == (@__FILE__) && !isempty(ARGS) && first(ARGS) in ("train", "refine", "replay", "refit")
  import War1gusAI
 end
 
 const USAGE = """
 Usage: julia --project=. competence.jl train DATA ENGINE AI_BINARY BASELINE NEW_DIR
        julia --project=. competence.jl refine DATA ENGINE AI_BINARY BASELINE NEW_DIR TRAIN_DIR
+       julia --project=. competence.jl replay TRAIN_DIR REFINED_DIR NEW_DIR
+       julia --project=. competence.jl refit BASELINE REPLAY_DIR NEW_DIR
+       julia --project=. competence.jl develop DATA ENGINE AI_BINARY CANDIDATE NEW_DIR
        julia --project=. competence.jl evaluate DATA ENGINE AI_BINARY BASELINE NEW_DIR CANDIDATE LAUNCHER [CYCLES]
 Paths are explicit; no run writes to or automatically promotes a source checkpoint.
 """
@@ -67,7 +70,8 @@ function fit(paths, sources, name, epochs, rate, seed; normalize=true, wait_stri
                                         learning_rate=rate, final_learning_rate=final_rate,
                                         normalize_inputs=normalize, wait_stride)
  write_json(joinpath(paths.root, "$name.json.zst"), obj(; source_sha256=checkpoint_digest(paths.base),
-            checkpoint_sha256=checkpoint_digest(target), seed, epochs, learning_rate=rate, wait_stride,
+            checkpoint_sha256=checkpoint_digest(target), seed, epochs, learning_rate=rate,
+            final_learning_rate=final_rate, wait_stride,
             normalize_inputs=normalize, sources=relpath.(sources, paths.root), fit=result))
  return target
 end
@@ -96,11 +100,11 @@ function train(paths)
  return fit(paths, [teacher; recovery; openings; diverse], "candidate", 11, 0.001f0, 7691)
 end
 
-# Only replay the 60 known training games, never a recursive glob that could
+# Only replay scheduled training games, never a recursive glob that could
 # pick up evaluation, development or unrelated demonstrations.
-function replay_sources(root)
+function replay_sources(root, rounds=initial_rounds())
  sources = String[]
- for (group, cases) in pairs(initial_rounds())
+ for (group, cases) in pairs(rounds)
   for name in sort!([game_name(case...) for case in cases])
    path = joinpath(root, String(group), name, "demonstrations.jsonl")
    source = isfile(path * ".zst") ? path * ".zst" : path
@@ -132,10 +136,34 @@ function refine(paths, prior)
  for (name, cases) in pairs(transfer_rounds())
   append!(sources, collect_round(paths, String(name), previous, cases))
  end
- # Fit all openings jointly from the original PPO checkpoint, rather than
- # continuing to adapt a policy specialized to the three-worker start.
+ return joint_fit(paths, sources)
+end
+
+# Fit all openings jointly from the original PPO checkpoint, rather than
+# continuing to adapt a policy specialized to the three-worker start.
+function joint_fit(paths, sources)
  rate = 0.0015f0
  return fit(paths, sources, "candidate", 16, rate, 7691; wait_stride=3, final_rate=rate/10f0)
+end
+
+const REPLAY = "training.w1replay.zst"
+
+function replay(prior, refined, root)
+ sources = [replay_sources(prior); replay_sources(refined, transfer_rounds())]
+ mkdir(root)
+ cache = joinpath(root, REPLAY)
+ stats = War1gusAI.write_replay(sources, cache)
+ manifest = obj(; stats..., sha256=checkpoint_digest(cache),
+                sources=[obj(path=relpath(path, root), sha256=checkpoint_digest(path)) for path in sources])
+ write_json(joinpath(root, "replay.json.zst"), manifest)
+ return stats
+end
+
+function refit(base, dataset, root)
+ cache = joinpath(dataset, REPLAY)
+ manifest = C.read_json(joinpath(dataset, "replay.json.zst"))
+ require_option(checkpoint_digest(cache) == manifest["sha256"], "training replay digest mismatch")
+ return joint_fit((base=realpath(base), root=mkdir(root)), [cache])
 end
 
 function tournament(paths, launcher, name, checkpoint, snapshot, cycles)
@@ -153,26 +181,35 @@ end
 
 # Pair the two starts on each seed, seat and opponent. Both policies face
 # exactly these fixtures; development and collection use different layouts.
-evaluation_fixtures() = [(race(i), mod(i+2,4), 34308+i, opponent(i), label)
+evaluation_fixtures() = [(race(i), mod(i+2,4), 38060+i, opponent(i), label)
                          for i in 0:7 for label in keys(OPENINGS)]
+
+# Short repeatable screen for choosing a recipe before touching the paired holdout.
+function development_fixtures()
+ return map(0:7) do i
+  standard = iseven(i + i÷4)
+  (race(i), mod(i+1,4), 19940+i, standard ? "classic" : "passive", standard ? :standard : :roadless)
+ end
+end
+
+function games(paths, name, checkpoint, expected, fixtures, cycles)
+ rows = asyncmap(fixtures; ntasks=8) do fixture
+  side, seat, seed, ai, label = fixture
+  game = play(paths, "evaluate", joinpath(name, String(label)), checkpoint,
+              side, seat, seed, ai, cycles, 0, OPENINGS[label])
+  require_option(game["checkpoint_sha256"] == expected, "policy changed between games")
+  game
+ end
+ write_json(joinpath(paths.root, name, "results.json.zst"), rows)
+ return rows
+end
 
 function evaluate(paths, candidate, launcher, cycles)
  base_hash, candidate_hash = checkpoint_digest(paths.base), checkpoint_digest(candidate)
  require_option(base_hash != candidate_hash, "evaluation requires distinct policies")
  fixtures = evaluation_fixtures()
- function games(name, checkpoint, expected)
-  rows = asyncmap(fixtures; ntasks=8) do fixture
-   side, seat, seed, ai, label = fixture
-   game = play(paths, "evaluate", joinpath(name, String(label)), checkpoint,
-               side, seat, seed, ai, cycles, 0, OPENINGS[label])
-   require_option(game["checkpoint_sha256"] == expected, "policy changed between games")
-   game
-  end
-  write_json(joinpath(paths.root, name, "results.json.zst"), rows)
-  return rows
- end
- baseline = games("baseline", paths.base, base_hash)
- learned = games("candidate", candidate, candidate_hash)
+ baseline = games(paths, "baseline", paths.base, base_hash, fixtures, cycles)
+ learned = games(paths, "candidate", candidate, candidate_hash, fixtures, cycles)
  forward = tournament(paths, launcher, "forward", candidate, paths.base, cycles)
  reverse = tournament(paths, launcher, "reverse", paths.base, candidate, cycles)
  league = C.league_comparison(forward, reverse)
@@ -207,7 +244,11 @@ function summarize(rows)
 end
 
 function main(args)
- !isempty(args) && ((args[1] == "train" && length(args) == 6) ||
+ if length(args) == 4 && args[1] in ("replay", "refit")
+  first, second, root = realpath(args[2]), realpath(args[3]), abspath(args[4])
+  return args[1] == "replay" ? replay(first, second, root) : refit(first, second, root)
+ end
+ !isempty(args) && ((args[1] in ("train", "develop") && length(args) == 6) ||
                     (args[1] == "refine" && length(args) == 7) ||
                     (args[1] == "evaluate" && length(args) in (8, 9))) || throw(ArgumentError(USAGE))
  paths = (data=realpath(args[2]), engine=realpath(args[3]), binary=realpath(args[4]),
@@ -223,6 +264,9 @@ function main(args)
   run = merge(paths, (; runtime))
   args[1] == "train" && return train(run)
   args[1] == "refine" && return refine(run, args[7])
+  if args[1] == "develop"
+   return summarize(games(run, "development", run.base, checkpoint_digest(run.base), development_fixtures(), 10400))
+  end
   evaluate(run, candidate, launcher, cycles)
  end
 end

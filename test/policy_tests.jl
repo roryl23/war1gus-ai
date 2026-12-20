@@ -1412,35 +1412,131 @@ end
  end
 end
 
-@testset "v7 checkpoints and explicit v6/v5/v4 migrations" begin
+@testset "v8 checkpoints and explicit v7/v6/v5/v4 migrations" begin
  mktempdir() do directory
   path = joinpath(directory, "trajectory.jls")
   trainer = War1gusAI.create_trainer(mode=War1gusAI.MODE_TRAIN, checkpoint_path=path, seed=41)
   War1gusAI.save_checkpoint!(trainer)
   payload = open(deserialize, path)
-  @test (payload.version, payload.protocol_version, payload.policy_version) == (7, 5, 5)
-  @test (payload.entity_words, payload.candidate_words) == (19, 13)
-  @test (payload.entity_features, payload.candidate_features) == (64, 115)
-  for incompatible in ((version=6,), (protocol_version=4,), (entity_words=14,),
-   (entity_features=52,), (catalog_version=9,), (policy_version=4,),
-   (candidate_words=12,), (candidate_features=90,))
+  @test (payload.version, payload.protocol_version, payload.policy_version) == (8, 5, 6)
+  @test (payload.header_words, payload.entity_words, payload.candidate_words) == (22, 19, 13)
+  @test (payload.header_features, payload.entity_features, payload.candidate_features) == (38, 64, 131)
+  for incompatible in ((version=7,), (protocol_version=4,), (header_features=22,), (entity_words=14,),
+   (entity_features=52,), (catalog_version=9,), (policy_version=5,),
+   (candidate_words=12,), (candidate_features=115,))
    open(path, "w") do io
     serialize(io, merge(payload, incompatible))
    end
    @test_throws ArgumentError War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE, checkpoint_path=path)
   end
+  legacy_metadata = Base.structdiff(payload, (header_features=38,))
+  open(path, "w") do io
+   serialize(io, legacy_metadata)
+  end
+  @test_throws ArgumentError War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE, checkpoint_path=path)
+
+  # Nonzero biases and Adam moments distinguish a weight import from a fresh policy
+  # or a continuation with the legacy optimizer.
+  function warmed_legacy_optimizer!(legacy)
+   optimizer = Flux.setup(War1gusAI._ppo_optimizer(), legacy)
+   warmup = Flux.withgradient(legacy) do policy
+    sum(policy.header_encoder.bias) + sum(policy.entity_encoder.bias) +
+    sum(policy.candidate_encoder.bias) + sum(policy.score_head.layers[2].bias) +
+    sum(policy.value_head.layers[2].bias)
+   end
+   Flux.update!(optimizer, legacy, warmup.grad[1])
+   return optimizer
+  end
   old_policy = War1gusAI.create_policy(seed=41)
+  old_header = Flux.Dense(old_policy.header_encoder.weight[:, 1:22], true, tanh)
+  legacy_v7 = War1gusAI.AiPolicy(old_header, old_policy.entity_encoder,
+   Flux.Dense(old_policy.candidate_encoder.weight[:, 1:115], true, tanh),
+   old_policy.score_head, old_policy.value_head)
+  v7_optimizer = warmed_legacy_optimizer!(legacy_v7)
+  v7_payload = merge(legacy_metadata, (version=7, policy_version=5, candidate_features=115,
+   update_count=37, model_state=Flux.state(legacy_v7), optimizer_state=v7_optimizer,
+   migration_source=(source="earlier", version=6)))
+  source_v7 = joinpath(directory, "source-v7.jls")
+  destination_v7 = joinpath(directory, "migrated-v7.jls")
+  open(source_v7, "w") do io
+   serialize(io, v7_payload)
+  end
+  bytes_v7 = read(source_v7)
+  @test_throws ArgumentError War1gusAI.create_trainer(mode=War1gusAI.MODE_INFERENCE, checkpoint_path=source_v7)
+  @test_throws ArgumentError War1gusAI.migrate_v6_checkpoint!(source_v7, destination_v7)
+  migration_v7 = War1gusAI.migrate_v7_checkpoint!(source_v7, destination_v7)
+  @test migration_v7.inference_parity
+  @test (migration_v7.source_version, migration_v7.source_update_count) == (7, 37)
+  @test read(source_v7) == bytes_v7
+  @test_throws ArgumentError War1gusAI.migrate_checkpoint!(source_v7, destination_v7)
+  migrated_v7 = open(deserialize, destination_v7)
+  provenance = migrated_v7.migration_source
+  @test provenance.inference_parity
+  @test (provenance.version, provenance.policy_version, provenance.update_count) == (7, 5, 37)
+  @test provenance.source == abspath(source_v7)
+  @test provenance.previous_migration_source == v7_payload.migration_source
+  restored_v7 = War1gusAI.create_policy(seed=17)
+  fresh = Flux.setup(War1gusAI._ppo_optimizer(), restored_v7)
+  loaded = War1gusAI.load_policy_checkpoint!(destination_v7, restored_v7, fresh)
+  @test loaded.loaded && loaded.update_count == 37
+  @test same_optimizer_state(loaded.optimizer_state, fresh)
+  @test Flux.state(restored_v7) == migrated_v7.model_state
+  @test restored_v7.header_encoder.weight[:, 1:22] == old_header.weight
+  @test all(iszero, restored_v7.header_encoder.weight[:, 23:end])
+  @test restored_v7.header_encoder.bias == old_header.bias
+  @test restored_v7.candidate_encoder.weight[:, 1:115] == legacy_v7.candidate_encoder.weight
+  @test all(iszero, restored_v7.candidate_encoder.weight[:, 116:end])
+  @test restored_v7.candidate_encoder.bias == legacy_v7.candidate_encoder.bias
+  for layer in (:entity_encoder, :score_head, :value_head)
+   @test getproperty(migrated_v7.model_state, layer) == getproperty(v7_payload.model_state, layer)
+  end
+
+  # Evaluate the archived actor and critic using only the original inputs.
+  observations = representative_ppo_observations()
+  push!(observations, War1gusAI.parse_state(v5_state(candidates=[
+   v5_candidate(), v5_candidate(kind=13, actor=1, actor_mask=0x04000001)])))
+  workspace = War1gusAI.InferenceWorkspace()
+  for observation in observations
+   scores, value = War1gusAI._inference_forward!(workspace, restored_v7, observation)
+   header = legacy_v7.header_encoder(workspace.header_input[1:22])
+   embeddings = [legacy_v7.entity_encoder(workspace.entity_input[:, i]) for i in eachindex(observation.entities)]
+   context = War1gusAI._entity_context(embeddings)
+   global_context = header .+ context
+   expected_scores = map(eachindex(observation.candidates)) do i
+    candidate = observation.candidates[i]
+    encoded = legacy_v7.candidate_encoder(workspace.candidate_input[1:115, i])
+    actor = War1gusAI._entity_embedding_or_zero(embeddings, War1gusAI.candidate_actor(candidate))
+    target = War1gusAI._entity_embedding_or_zero(embeddings, War1gusAI.candidate_target(candidate))
+    only(legacy_v7.score_head(vcat(global_context, encoded, actor, target))) +
+     War1gusAI.candidate_bootstrap_score(candidate)
+   end
+   @test scores ≈ expected_scores atol=2f-5 rtol=2f-5
+   @test value ≈ only(legacy_v7.value_head(vcat(global_context, context))) atol=2f-5 rtol=2f-5
+  end
+  invalid_v7 = joinpath(directory, "invalid-v7.jls")
+  invalid_output = joinpath(directory, "invalid-v7-output.jls")
+  for incompatible in ((protocol_version=4,), (header_features=38,), (entity_features=52,),
+   (candidate_features=131,), (candidate_words=12,), (catalog_version=9,), (reward_version=3,),
+   (policy_version=6,), (ppo_version=2,), (algorithm="other",), (update_count=-1,),
+   (model_state=payload.model_state,), (optimizer_state=payload.optimizer_state,))
+   open(invalid_v7, "w") do io
+    serialize(io, merge(v7_payload, incompatible))
+   end
+   @test_throws ArgumentError War1gusAI.migrate_checkpoint!(invalid_v7, invalid_output)
+   @test !ispath(invalid_output)
+  end
+  open(invalid_v7, "w") do io
+   serialize(io, Base.structdiff(v7_payload, (candidate_features=115,)))
+  end
+  @test_throws ArgumentError War1gusAI.migrate_v7_checkpoint!(invalid_v7, invalid_output)
+  @test !ispath(invalid_output)
+
   old_entity = Flux.Dense(52 => War1gusAI.EMBED_DIM, tanh)
   old_candidate = Flux.Dense(90 => War1gusAI.EMBED_DIM, tanh)
-  legacy_v6 = War1gusAI.AiPolicy(old_policy.header_encoder, old_entity,
+  legacy_v6 = War1gusAI.AiPolicy(old_header, old_entity,
    old_candidate, old_policy.score_head, old_policy.value_head)
-  old_optimizer = Flux.setup(War1gusAI._ppo_optimizer(), legacy_v6)
-  warmup = Flux.withgradient(legacy_v6) do policy
-   sum(policy.entity_encoder(fill(0.5f0, 52))) +
-   sum(policy.candidate_encoder(fill(0.5f0, 90)))
-  end
-  Flux.update!(old_optimizer, legacy_v6, warmup.grad[1])
-  old_payload = merge(payload, (version=6, protocol_version=4, entity_features=52,
+  old_optimizer = warmed_legacy_optimizer!(legacy_v6)
+  old_payload = merge(legacy_metadata, (version=6, protocol_version=4, entity_features=52,
    candidate_words=12, candidate_features=90, policy_version=4,
    model_state=Flux.state(legacy_v6), optimizer_state=old_optimizer,
    migration_source=(source="earlier", version=5)))
@@ -1459,7 +1555,7 @@ end
   @test read(source_v6) == source_bytes
   @test_throws ArgumentError War1gusAI.migrate_v6_checkpoint!(source_v6, destination)
   migrated = open(deserialize, destination)
-  @test (migrated.version, migrated.protocol_version, migrated.policy_version) == (7, 5, 5)
+  @test (migrated.version, migrated.protocol_version, migrated.policy_version) == (8, 5, 6)
   @test migrated.migration_source.source == abspath(source_v6)
   @test migrated.migration_source.previous_migration_source == old_payload.migration_source
   @test !migrated.migration_source.inference_parity
@@ -1473,8 +1569,8 @@ end
   @test all(iszero, restored.entity_encoder.weight[:, 52:64])
   @test restored.candidate_encoder.weight[:, 1] == old_candidate.weight[:, 1]
   @test restored.candidate_encoder.weight[:, 2:88] == old_candidate.weight[:, 4:90]
-  @test all(iszero, restored.candidate_encoder.weight[:, 89:115])
-  for layer in (:header_encoder, :score_head, :value_head)
+  @test all(iszero, restored.candidate_encoder.weight[:, 89:end])
+  for layer in (:score_head, :value_head)
    @test getproperty(Flux.state(restored), layer) == getproperty(Flux.state(legacy_v6), layer)
   end
   @test restored.entity_encoder.bias == old_entity.bias
@@ -1489,7 +1585,7 @@ end
     joinpath(directory, "invalid-v6-output.jls"))
   end
   old_small_entity = Flux.Dense(14 => War1gusAI.EMBED_DIM, tanh)
-  legacy_v5 = War1gusAI.AiPolicy(old_policy.header_encoder, old_small_entity,
+  legacy_v5 = War1gusAI.AiPolicy(old_header, old_small_entity,
    old_candidate, old_policy.score_head, old_policy.value_head)
   v5_payload = Base.structdiff(merge(old_payload, (
     version=5, protocol_version=3, entity_words=14,
@@ -1508,8 +1604,9 @@ end
   @test all(iszero, restored_v5.entity_encoder.weight[:, 14:64])
   @test restored_v5.candidate_encoder.weight[:, 1] == old_candidate.weight[:, 1]
   @test restored_v5.candidate_encoder.weight[:, 2:88] == old_candidate.weight[:, 4:90]
+  @test all(iszero, restored_v5.candidate_encoder.weight[:, 89:end])
   small_candidate = Flux.Dense(12 => War1gusAI.EMBED_DIM, tanh)
-  legacy_v4 = War1gusAI.AiPolicy(old_policy.header_encoder, old_small_entity,
+  legacy_v4 = War1gusAI.AiPolicy(old_header, old_small_entity,
    small_candidate, old_policy.score_head, old_policy.value_head)
   v4_payload = Base.structdiff(merge(v5_payload, (
     version=4, catalog_version=9, policy_version=3,
@@ -1526,9 +1623,14 @@ end
    checkpoint_path=migrated_v4).policy
   @test restored_v4.candidate_encoder.weight[:, 1] == small_candidate.weight[:, 1]
   @test restored_v4.candidate_encoder.weight[:, 2:10] == small_candidate.weight[:, 4:12]
-  @test all(iszero, restored_v4.candidate_encoder.weight[:, 11:115])
+  @test all(iszero, restored_v4.candidate_encoder.weight[:, 11:end])
   @test restored_v4.entity_encoder.weight[:, 1:13] == old_small_entity.weight[:, 2:14]
   @test all(iszero, restored_v4.entity_encoder.weight[:, 14:64])
+  for imported in (restored, restored_v5, restored_v4)
+   @test imported.header_encoder.weight[:, 1:22] == old_header.weight
+   @test all(iszero, imported.header_encoder.weight[:, 23:end])
+   @test imported.header_encoder.bias == old_header.bias
+  end
   open(path, "w") do io
    serialize(io, (version=3, obsolete_checkpoint=true, update_count=0))
   end
@@ -1597,12 +1699,51 @@ end
  @test result.grad[1] ≈ Float32[0.5, -0.5, 0, -1, 0, 1] ./ 3f0
 end
 
+@testset "economy and tactics from observed orders, not structural IDs" begin
+ function unit(role, action; relation=0, flags=0, kwargs...)
+  record = v5_entity(; relation, role, kwargs...)
+  record[11] = UInt32(16 * action + flags)
+  return record
+ end
+ entities = [unit(1, 20; resource=1), unit(1, 20; resource=2), unit(1, 17), unit(1, 1; flags=8),
+             unit(2, 10), unit(4, 1; flags=10), unit(3, 13; flags=2), unit(8, 1; flags=9),
+             unit(14, 0; relation=2, x=29), unit(2, 0; relation=1, x=14, y=28, flags=2, hp=30),
+             unit(9, 0; relation=1, flags=1)]
+ choices = [v5_candidate(), v5_candidate(kind=15, actor=8, target=10, verb=13),
+            v5_candidate(kind=16, actor=4, verb=19, x=22, gold=700, wood=200),
+            v5_candidate(kind=16, actor=4, verb=11, x=22, y=0),
+            v5_candidate(kind=17, actor=4, verb=19, x=22, y=0)]
+ state = v5_state(; entities, candidates=choices)
+ state[7] = state[8] # All capacity used, with a train order still in progress.
+ obs = War1gusAI.parse_state(state)
+ header = War1gusAI.encode_header(obs)
+ @test header[23:38] ≈ Float32[-1/8, 4/8, 1/4, 1/4, 1/4, 1/2, 1/2, 1/4, 1/2, 1/2,
+                              1/2, 1/12, 1/8, 0, 1/12, 1/12]
+ entities[9][5] = 28
+ near = War1gusAI.parse_state(v5_state(; entities))
+ @test War1gusAI.encode_header(near)[36] == 1f0
+ inputs = hcat((War1gusAI.encode_candidate(c, obs) for c in obs.candidates)...)
+ @test all(iszero, inputs[116:end, 1])
+ @test inputs[116:end, 2] ≈ Float32[1,0,0,0, 0,1,0,0,1,1/2, 6/24,8/24,8/24,1/9, 0,0]
+ @test inputs[126:end, 3] ≈ Float32[2/24,0,2/24,1/3,-200/500,300/500]
+ @test inputs[126:129, 4] == inputs[126:129, 5] ≈ Float32[2/24,20/24,20/24,1/21]
+ step = War1gusAI.TrajectoryStep(obs, 1, 0f0, 0f0, 0f0, false, UInt32(0))
+ batch = War1gusAI._pack_ppo_batch([step], Float32[0], Float32[1])
+ workspace = War1gusAI.InferenceWorkspace()
+ policy = War1gusAI.create_policy(seed=680)
+ scores, value = War1gusAI._inference_forward!(workspace, policy, obs)
+ @test workspace.header_input == batch.headers[:, 1] == header
+ @test workspace.candidate_input[:, 1:5] == batch.candidates == inputs
+ @test scores ≈ War1gusAI.candidate_scores(policy, obs) atol=3f-5
+ @test value ≈ War1gusAI.value_estimate(policy, obs) atol=3f-5
+end
+
 @testset "semantic candidate features preserve packed CPU gradients" begin
  base = v5_candidate(kind=14, auxiliary=0x80010001, verb=23, gold=400, wood=200, ready=2)
  alternate = v5_candidate(kind=14, auxiliary=0x00010001, verb=24, gold=800, wood=100, ready=2)
  first_features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(base)))
  other_features = War1gusAI.encode_candidate(War1gusAI.CandidateObservation(Tuple(alternate)))
- @test length(first_features) == length(other_features) == War1gusAI.CANDIDATE_FEATURE_COUNT == 115
+ @test length(first_features) == length(other_features) == War1gusAI.CANDIDATE_FEATURE_COUNT == 131
  @test first_features[6:9] ≈ Float32[23/32, 400/20_000, 200/20_000, 2/32] atol = 1f-7
  @test first_features[10] == 0
  @test first_features[11+14] == 1
@@ -1650,7 +1791,7 @@ end
  @test War1gusAI._inference_forward!(War1gusAI.InferenceWorkspace(), policy, observation)[1] ≈ score atol = 2f-5
  step = War1gusAI.TrajectoryStep(observation, 1, 0f0, 0f0, 0f0, false, UInt32(0))
  batch = War1gusAI._pack_ppo_batch([step], Float32[0], Float32[1])
- @test size(batch.candidates) == (115, 3)
+ @test size(batch.candidates) == (131, 3)
  packed = Flux.withgradient(policy) do trained
   War1gusAI._supervised_loss(trained, batch)
  end
@@ -1823,7 +1964,7 @@ include("packed_replay_tests.jl")
   initial = War1gusAI.create_policy(seed=22)
   fill!(initial.score_head.layers[2].weight, 0f0)
   fill!(initial.score_head.layers[2].bias, 0f0)
-  legacy = War1gusAI.AiPolicy(initial.header_encoder,
+  legacy = War1gusAI.AiPolicy(Flux.Dense(initial.header_encoder.weight[:, 1:22], true, tanh),
    Flux.Dense(14 => War1gusAI.EMBED_DIM, tanh),
    Flux.Dense(12 => War1gusAI.EMBED_DIM, tanh),
    initial.score_head, initial.value_head)
@@ -1835,7 +1976,7 @@ include("packed_replay_tests.jl")
   old_source = joinpath(directory, "legacy.jls")
   open(old_source, "w") do io
    serialize(io, Base.structdiff(legacy_payload,
-    NamedTuple{(:entity_features, :candidate_features, :migration_source)}((52, 90, nothing))))
+    (header_features=38, entity_features=64, candidate_features=131, migration_source=nothing)))
   end
   War1gusAI.migrate_v4_checkpoint!(old_source, source)
   source_bytes = read(source)

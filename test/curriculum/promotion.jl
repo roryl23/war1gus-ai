@@ -1,5 +1,8 @@
 promotion_rows(path) = C.read_artifact(io -> [parse_json_object(line) for line in eachline(io)], path)
 promotion_cycles(path) = [row["cycle"] for row in promotion_rows(path)]
+v7_learning_contract() = obj(state_protocol=5, header_words=22, entity_words=19, entity_features=64,
+                             candidate_words=13, candidate_features=115, catalog_version=10,
+                             policy_version=5, checkpoint_version=7)
 
 @testset "Wait demonstration requires a later pending job effect" begin
     mktempdir() do dir
@@ -103,6 +106,19 @@ end
         mixed = C.combine([first_path, compressed], output)
         @test mixed["proved"] == result["proved"]
         @test mixed["capabilities"]["orc:train:unit-peon"]["evidence_reports"] == [compressed]
+
+        # Even identical digests cannot merge legacy, unversioned and current model proofs.
+        archived = v7_learning_contract()
+        write_json(first_path, merge(evaluation, obj(learning_contract=archived)))
+        @test_throws ArgumentError C.combine([first_path, second_path], output)
+        @test_throws ArgumentError C.combine([second_path, first_path], output)
+        write_json(second_path, merge(orc, obj(learning_contract=archived)))
+        @test C.combine([first_path, second_path], output)["learning_contract"] == archived
+        write_json(second_path, merge(orc, obj(learning_contract=MANIFEST["learning_contract"])))
+        @test_throws ArgumentError C.combine([first_path, second_path], output)
+        write_json(second_path, merge(orc, obj(learning_contract=archived,
+            model_identity=merge(identity, obj(required_checkpoint_version=8)))))
+        @test_throws ArgumentError C.combine([second_path], output)
     end
 end
 
@@ -116,10 +132,16 @@ end
         destination = joinpath(dir, "recovered")
         @test_throws ArgumentError C.repromote([source], destination)
         report["completed"] = true
-        report["learning_contract"] = merge(MANIFEST["learning_contract"], obj(state_protocol=4, candidate_words=12))
-        write_json(source, report)
-        @test_throws ArgumentError C.repromote([source], destination)
-        @test !ispath(destination)
+        archived = v7_learning_contract()
+        for contract in (merge(MANIFEST["learning_contract"], obj(state_protocol=4, candidate_words=12)),
+                         merge(archived, obj(candidate_features=131)), merge(archived, obj(header_features=22)),
+                         merge(archived, obj(catalog_version=9)), merge(archived, obj(policy_version=6)),
+                         delete!(copy(archived), "entity_features"), nothing)
+            report["learning_contract"] = contract
+            write_json(source, report)
+            @test_throws ArgumentError C.repromote([source], destination)
+            @test !ispath(destination)
+        end
         report["learning_contract"] = MANIFEST["learning_contract"]
         write_json(source, report)
         original_sha = C.checkpoint_digest(source)
@@ -185,7 +207,10 @@ end
         write_json(plain, original)
         positions = Int[]
         promoted = C.promote_corpus(events, corpus, "human"; handoff_index=4, promoted_positions=positions)
-        report = merge(original, obj(events=copy(events), promoted_records=promoted))
+        archived = v7_learning_contract()
+        report = merge(original, obj(events=copy(events), promoted_records=promoted,
+                       learning_contract=archived,
+                       model_identity=obj(checkpoint_used_for_inference=true, required_checkpoint_version=7)))
         C.compact_receipts!(report, corpus, positions)
         write_json(source, report)
         @test !isfile(joinpath(compact, "demonstrations.jsonl"))
@@ -203,9 +228,10 @@ end
         output = joinpath(dir, "recovered")
         results = C.repromote([plain, source], output)
         @test [r["promoted_records"] for r in results] == [2, 2]
-        for (name, suffix) in (("plain", ""), ("compact", ".zst"))
+        @test [r["learning_contract"] for r in results] == [MANIFEST["learning_contract"], archived]
+        for (index, (name, suffix)) in enumerate((("plain", ""), ("compact", ".zst")))
             @test promotion_rows(joinpath(output, name, "demonstrations.jsonl" * suffix)) == labels
-            @test read_json(joinpath(output, name, "promotion.json" * suffix))["promoted_records"] == 2
+            @test read_json(joinpath(output, name, "promotion.json" * suffix)) == results[index]
         end
 
         rejected = joinpath(dir, "rejected")
@@ -215,6 +241,8 @@ end
             @test_throws ArgumentError C.repromote([plain, source], rejected)
             @test !ispath(rejected)
         end
+        reject(merge(report, obj(completed=false)))
+        reject(merge(report, obj(model_identity=obj(checkpoint_used_for_inference=true, required_checkpoint_version=8))))
         reject(delete!(copy(report), "corpus_sha256"))
         reject(merge(report, obj(promoted_records=1)))
         for (index, change) in ((9, obj(row=2)), (11, obj(row=1)), (9, obj(row=true)), (9, obj(position=4)))

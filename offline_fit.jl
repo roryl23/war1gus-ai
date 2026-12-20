@@ -3,7 +3,7 @@ using War1gusAI
 
 function main(args)
  length(args) >= 3 || throw(ArgumentError(
-  "usage: julia --project=. offline_fit.jl DEMONSTRATIONS.jsonl[.zst] CURRENT_CHECKPOINT.jls NEW_OUTPUT_CHECKPOINT.jls [--epochs N] [--batch-size N] [--seed N] [--learning-rate FLOAT] [--final-learning-rate FLOAT] [--heldout-fraction FLOAT] [--normalize-inputs true|false] [--wait-stride N]"))
+  "usage: julia --project=. offline_fit.jl DEMONSTRATIONS.jsonl[.zst]|CACHE.w1replay.zst CURRENT_CHECKPOINT.jls NEW_OUTPUT_CHECKPOINT.jls [--epochs N] [--batch-size N] [--seed N] [--learning-rate FLOAT] [--final-learning-rate FLOAT] [--heldout-fraction FLOAT] [--normalize-inputs true|false] [--wait-stride N]"))
  options = Dict{String,String}()
  length(args) % 2 == 1 || throw(ArgumentError("options require a value"))
  for index in 4:2:length(args)

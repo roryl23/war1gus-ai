@@ -8,6 +8,7 @@ using Statistics
 
 const STATE_VERSION = UInt32(5)
 const STATE_HEADER_WORDS = 22
+const HEADER_FEATURE_COUNT = STATE_HEADER_WORDS + 16
 const ENTITY_WORDS = 19
 const ENTITY_FEATURE_COUNT = 64
 const CANDIDATE_WORDS = 13
@@ -16,13 +17,13 @@ const MAX_STATE_WORDS = 1_048_576
 const MAX_ENTITY_COUNT = div(MAX_STATE_WORDS - STATE_HEADER_WORDS, ENTITY_WORDS)
 const CANDIDATE_KIND_COUNT = 19
 const CANDIDATE_VERB_COUNT = 27
-const CANDIDATE_FEATURE_COUNT = 10 + CANDIDATE_KIND_COUNT + CANDIDATE_VERB_COUNT + 32 + CANDIDATE_VERB_COUNT
+const CANDIDATE_FEATURE_COUNT = 10 + CANDIDATE_KIND_COUNT + CANDIDATE_VERB_COUNT + 32 + CANDIDATE_VERB_COUNT + 16
 const EMBED_DIM = 48
 const HIDDEN_DIM = 96
-const CHECKPOINT_VERSION = 7
+const CHECKPOINT_VERSION = 8
 const CATALOG_VERSION = 10
 const REWARD_VERSION = 4
-const POLICY_VERSION = 5
+const POLICY_VERSION = 6
 const PPO_VERSION = 1
 const DEFAULT_RANDOM_SEED = 0x574131
 const DEFAULT_BATCH_SIZE = 128
@@ -243,7 +244,7 @@ function create_policy(; seed::Integer=DEFAULT_RANDOM_SEED)
  rng = MersenneTwister(seed)
  init = (dimensions...) -> Flux.glorot_uniform(rng, dimensions...)
  return AiPolicy(
-  Dense(STATE_HEADER_WORDS => EMBED_DIM, tanh; init),
+  Dense(HEADER_FEATURE_COUNT => EMBED_DIM, tanh; init),
   Dense(ENTITY_FEATURE_COUNT => EMBED_DIM, tanh; init),
   Dense(CANDIDATE_FEATURE_COUNT => EMBED_DIM, tanh; init),
   Chain(Dense(4 * EMBED_DIM => HIDDEN_DIM, tanh; init), Dense(HIDDEN_DIM => 1; init)),
@@ -267,8 +268,67 @@ end
  )
 end
 
-encode_header(header::NTuple{STATE_HEADER_WORDS,UInt32})::Vector{Float32} =
- collect(_header_features(header))
+@inline _idle(flags) = !iszero(flags & 8)
+@inline _gap(a::UInt32, b::UInt32) = abs(Int(a) - Int(b))
+
+# Roads belong to the neutral player, including those next to enemy bases.
+# Check proximity to an owned hall rather than counting everyone's roads.
+function _nearby_road(entities, hall)
+ for entity in entities
+  road = entity.words
+  road[4] == 14 && max(_gap(road[5], hall[5]), _gap(road[6], hall[6])) <= 8 && return true
+ end
+ return false
+end
+
+# Mean pooling can hide the only builder or idle producer among hundreds of
+# unrelated entities. Count the observed roles and current orders directly.
+function _header_features(observation::StateObservation)
+ workers = idle_workers = gold = wood = builders = foundations = 0
+ farms = barracks = idle_barracks = training = 0
+ troops = idle_troops = enemy_troops = enemy_buildings = 0
+ road = false
+ for entity in observation.entities
+  w = entity.words
+  relation, role, flags = w[3], w[4], w[11]
+  if relation == 0
+   action = flags >> 4
+   training += action == 10
+   foundations += action == 13
+   if role == 1
+    workers += 1
+    idle_workers += _idle(flags)
+    gold += action == 20 && w[15] == 1
+    wood += action == 20 && w[15] == 2
+    builders += action == 17
+   elseif role == 2
+    road || (road = _nearby_road(observation.entities, w))
+   elseif role == 3
+    farms += 1
+   elseif role == 4
+    barracks += 1
+    idle_barracks += _idle(flags)
+   elseif 8 <= role <= 11
+    troops += 1
+    idle_troops += _idle(flags)
+   end
+  elseif relation == 1
+   enemy_troops += 8 <= role <= 11
+   enemy_buildings += !iszero(flags & 2)
+  end
+ end
+ h = observation.header
+ return (
+  _header_features(h)..., _bounded(Int(h[7]) - Int(h[8]) - training, 8),
+  _bounded(workers, 8), _bounded(idle_workers, 4), _bounded(gold, 4), _bounded(wood, 4),
+  _bounded(builders, 2), _bounded(foundations, 2), _bounded(farms, 4), _bounded(barracks, 2),
+  _bounded(idle_barracks, 2), _bounded(training, 2), _bounded(troops, 12), _bounded(idle_troops, 8),
+  Float32(road), _bounded(enemy_troops, 12), _bounded(enemy_buildings, 12),
+ )
+end
+
+encode_header(observation::StateObservation) = collect(_header_features(observation))
+ChainRulesCore.@non_differentiable encode_header(::StateObservation)
 
 @inline function _worker_action_feature(word::UInt32)::Float32
  return Float32(word >> 4) / 32.0f0 + Float32(word & UInt32(0x0f)) / 512.0f0
@@ -341,8 +401,46 @@ function _entity_columns!(matrix::Matrix{Float32}, first_column::Int, entities::
  return nothing
 end
 
+# A missing reference is not a unit at (0,0). X-stage build sites have
+# only a column; forest columns also carry the nearest legal Y in word 6.
+@inline function _tactical_features(candidate, observation::StateObservation)
+ w = candidate.words
+ actor, target = candidate_actor(candidate), candidate_target(candidate)
+ flags = actor == 0 ? UInt32(0) : observation.entities[actor].words[11]
+ action = flags >> 4
+ dx = dy = 0
+ proximity = health = 0f0
+ role = target_flags = UInt32(0)
+ if target != 0
+  t = observation.entities[target].words
+  role, target_flags = t[4], t[11]
+  health = Float32(t[7]) / max(1f0, Float32(t[8]))
+ end
+ if actor != 0 && (target != 0 || w[1] == 16 || w[1] == 17)
+  a = observation.entities[actor].words
+  if target != 0
+   dx, dy = _gap(a[5], t[5]), _gap(a[6], t[6])
+  else
+   dx = _gap(a[5], w[5])
+   dy = w[1] == 17 || w[8] == 11 ? _gap(a[6], w[6]) : 0
+  end
+  proximity = inv(1f0 + Float32(max(dx, dy)))
+ end
+ return (
+  Float32(_idle(flags)), Float32(action == 20), Float32(action == 17 || action == 10), Float32(action == 6),
+  Float32(role == 1), Float32(role == 2), Float32(role == 4), Float32(!iszero(target_flags & 1)),
+  Float32(!iszero(target_flags & 2)), health,
+  _bounded(dx, 24), _bounded(dy, 24), _bounded(max(dx, dy), 24), proximity,
+  iszero(w[9]) ? 0f0 : _bounded(Int(observation.header[5]) - Int(w[9]), 500),
+  iszero(w[10]) ? 0f0 : _bounded(Int(observation.header[6]) - Int(w[10]), 500),
+ )
+end
+
+# As for isolated entity goals, never interpret structural ordinals as measurements.
+_tactical_features(candidate, ::Nothing) = ntuple(_ -> 0f0, Val(16))
+
 # Write the long one-hot and bit fields directly into their final column.
-@inline function _candidate_features!(output::AbstractVector{Float32}, candidate::CandidateObservation)
+@inline function _candidate_features!(output::AbstractVector{Float32}, candidate::CandidateObservation, observation)
  words = candidate.words
  @inbounds begin
   output[1] = _bounded(words[1], 13)
@@ -369,13 +467,17 @@ end
   for bit in 0:CANDIDATE_VERB_COUNT-1
    output[argument_offset+32+bit+1] = Float32(!iszero(words[13] & (UInt32(1) << bit)))
   end
+  tactical = _tactical_features(candidate, observation)
+  for index in eachindex(tactical)
+   output[argument_offset+32+CANDIDATE_VERB_COUNT+index] = tactical[index]
+  end
  end
  return output
 end
 
-encode_candidate(candidate::CandidateObservation)::Vector{Float32} =
- _candidate_features!(Vector{Float32}(undef, CANDIDATE_FEATURE_COUNT), candidate)
-ChainRulesCore.@non_differentiable encode_candidate(::CandidateObservation)
+encode_candidate(candidate::CandidateObservation, observation=nothing)::Vector{Float32} =
+ _candidate_features!(Vector{Float32}(undef, CANDIDATE_FEATURE_COUNT), candidate, observation)
+ChainRulesCore.@non_differentiable encode_candidate(::CandidateObservation, ::StateObservation)
 
 # The workspace owns all batch storage. It is not part of Flux.@layer (or any checkpoint),
 # and a session never shares it with another session or the PPO worker.
@@ -397,7 +499,7 @@ mutable struct InferenceWorkspace
 end
 
 InferenceWorkspace() = InferenceWorkspace(
- Vector{Float32}(undef, STATE_HEADER_WORDS), Vector{Float32}(undef, EMBED_DIM),
+ Vector{Float32}(undef, HEADER_FEATURE_COUNT), Vector{Float32}(undef, EMBED_DIM),
  Matrix{Float32}(undef, ENTITY_FEATURE_COUNT, 0), Matrix{Float32}(undef, EMBED_DIM, 0),
  zeros(Float32, EMBED_DIM), Vector{Float32}(undef, EMBED_DIM),
  Matrix{Float32}(undef, CANDIDATE_FEATURE_COUNT, 0),
@@ -433,8 +535,8 @@ function _inference_scores!(
  candidate_count > 0 || throw(ArgumentError("terminal states have no selectable candidates"))
  _size_workspace!(workspace, entity_count, candidate_count)
 
- header_features = _header_features(observation.header)
- @inbounds for row in 1:STATE_HEADER_WORDS
+ header_features = _header_features(observation)
+ @inbounds for row in 1:HEADER_FEATURE_COUNT
   workspace.header_input[row] = header_features[row]
  end
  header_layer = policy.header_encoder
@@ -468,7 +570,7 @@ function _inference_scores!(
  end
 
  @inbounds for (column, candidate) in enumerate(observation.candidates)
-  _candidate_features!(@view(workspace.candidate_input[:, column]), candidate)
+  _candidate_features!(@view(workspace.candidate_input[:, column]), candidate, observation)
  end
  candidate_layer = policy.candidate_encoder
  @views mul!(
@@ -547,7 +649,7 @@ function _entity_embeddings(policy::AiPolicy, observation::StateObservation)
 end
 
 function _encoded_context(policy::AiPolicy, observation::StateObservation)
- header_embedding = policy.header_encoder(encode_header(observation.header))
+ header_embedding = policy.header_encoder(encode_header(observation))
  entity_embeddings = _entity_embeddings(policy, observation)
  return header_embedding, entity_embeddings
 end
@@ -570,10 +672,11 @@ end
 function _candidate_score(
  policy::AiPolicy,
  candidate::CandidateObservation,
+ observation::StateObservation,
  global_context,
  entity_embeddings,
 )
- candidate_embedding = policy.candidate_encoder(encode_candidate(candidate))
+ candidate_embedding = policy.candidate_encoder(encode_candidate(candidate, observation))
  actor_embedding = _entity_embedding_or_zero(entity_embeddings, candidate_actor(candidate))
  target_embedding = _entity_embedding_or_zero(entity_embeddings, candidate_target(candidate))
  return only(policy.score_head(vcat(global_context, candidate_embedding, actor_embedding, target_embedding))) +
@@ -587,7 +690,7 @@ function _policy_forward(policy::AiPolicy, observation::StateObservation)
  entity_context = _entity_context(entity_embeddings)
  global_context = header_embedding .+ entity_context
  scores = map(
-  candidate -> _candidate_score(policy, candidate, global_context, entity_embeddings),
+  candidate -> _candidate_score(policy, candidate, observation, global_context, entity_embeddings),
   observation.candidates,
  )
  value = only(policy.value_head(vcat(global_context, entity_context)))
@@ -598,7 +701,7 @@ end
 function candidate_scores(policy::AiPolicy, observation::StateObservation)
  isempty(observation.candidates) && throw(ArgumentError("terminal states have no selectable candidates"))
  global_context, entity_embeddings = _global_context(policy, observation)
- return map(candidate -> _candidate_score(policy, candidate, global_context, entity_embeddings), observation.candidates)
+ return map(candidate -> _candidate_score(policy, candidate, observation, global_context, entity_embeddings), observation.candidates)
 end
 
 function candidate_scores(policy::AiPolicy, state::AbstractVector{<:Integer})
@@ -764,6 +867,7 @@ function checkpoint_payload(policy::AiPolicy, optimizer_state, update_count::Int
   version=CHECKPOINT_VERSION,
   protocol_version=Int(STATE_VERSION),
   header_words=STATE_HEADER_WORDS,
+  header_features=HEADER_FEATURE_COUNT,
   entity_words=ENTITY_WORDS,
   candidate_words=CANDIDATE_WORDS,
   entity_features=ENTITY_FEATURE_COUNT,
@@ -819,15 +923,16 @@ end
 function _validate_checkpoint_payload(payload, fresh_optimizer_state)::Nothing
  payload isa NamedTuple || throw(ArgumentError("AI checkpoint has an invalid format"))
  required = (
-  :version, :protocol_version, :header_words, :entity_words, :entity_features, :candidate_words, :max_candidates,
+  :version, :protocol_version, :header_words, :header_features, :entity_words, :entity_features, :candidate_words, :max_candidates,
   :candidate_features, :catalog_version, :reward_version, :policy_version, :ppo_version, :algorithm, :update_count,
   :model_state, :optimizer_state,
  )
  all(field -> hasproperty(payload, field), required) ||
-  throw(ArgumentError("AI checkpoint is missing v7 policy compatibility metadata; migrate older checkpoints explicitly"))
+  throw(ArgumentError("AI checkpoint is missing v8 policy compatibility metadata; migrate older checkpoints explicitly"))
  payload.version == CHECKPOINT_VERSION || throw(ArgumentError("AI checkpoint version $(payload.version) is unsupported; migrate older checkpoints explicitly"))
  Int(payload.protocol_version) == Int(STATE_VERSION) || throw(ArgumentError("AI checkpoint protocol is incompatible"))
  Int(payload.header_words) == STATE_HEADER_WORDS || throw(ArgumentError("AI checkpoint header shape is incompatible"))
+ Int(payload.header_features) == HEADER_FEATURE_COUNT || throw(ArgumentError("AI checkpoint header feature shape is incompatible"))
  Int(payload.entity_words) == ENTITY_WORDS || throw(ArgumentError("AI checkpoint entity shape is incompatible"))
  Int(payload.entity_features) == ENTITY_FEATURE_COUNT || throw(ArgumentError("AI checkpoint entity feature shape is incompatible"))
  Int(payload.candidate_words) == CANDIDATE_WORDS || throw(ArgumentError("AI checkpoint candidate shape is incompatible"))

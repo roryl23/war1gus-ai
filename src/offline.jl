@@ -4,42 +4,43 @@ function _migrate_checkpoint_payload!(
  seed::Integer=DEFAULT_RANDOM_SEED,
 )
  payload isa NamedTuple || throw(ArgumentError("legacy checkpoint must be a named tuple"))
- required = (:version, :protocol_version, :header_words, :entity_words, :candidate_words,
-  :max_candidates, :catalog_version, :reward_version, :policy_version, :ppo_version,
-  :algorithm, :update_count, :model_state, :optimizer_state)
- source_version != 4 && (required = (required..., :candidate_features))
- source_version == 6 && (required = (required..., :entity_features))
- all(key -> hasproperty(payload, key), required) ||
-  throw(ArgumentError("incomplete v$source_version checkpoint metadata"))
+ numbers = (:version, :protocol_version, :header_words, :entity_words, :candidate_words,
+  :max_candidates, :catalog_version, :reward_version, :policy_version, :ppo_version, :update_count)
+ source_version >= 5 && (numbers = (numbers..., :candidate_features))
+ source_version >= 6 && (numbers = (numbers..., :entity_features))
+ all(key -> hasproperty(payload, key) && getproperty(payload, key) isa Integer &&
+            !(getproperty(payload, key) isa Bool), numbers) &&
+  all(key -> hasproperty(payload, key), (:algorithm, :model_state, :optimizer_state)) ||
+  throw(ArgumentError("incomplete or invalid v$source_version checkpoint metadata"))
  compatible = if source_version == 4
-  payload.version == 4 && payload.protocol_version == 3 && payload.header_words == 22 &&
-   payload.entity_words == 14 && payload.candidate_words == 12 &&
-   payload.max_candidates == MAX_CANDIDATES && payload.catalog_version in 4:9 &&
-   payload.reward_version in (3, 4) && payload.policy_version == 3 &&
-   payload.ppo_version == PPO_VERSION && payload.algorithm == PPO_ALGORITHM
+  payload.protocol_version == 3 && payload.entity_words == 14 && payload.candidate_words == 12 &&
+   payload.catalog_version in 4:9 && payload.reward_version in (3, 4) && payload.policy_version == 3
  elseif source_version == 5
-  payload.version == 5 && payload.protocol_version == 3 && payload.header_words == 22 &&
-   payload.entity_words == 14 && payload.candidate_words == 12 &&
-   payload.candidate_features == 90 && payload.max_candidates == MAX_CANDIDATES &&
-   payload.catalog_version == 10 && payload.reward_version == 4 &&
-   payload.policy_version == 4 && payload.ppo_version == PPO_VERSION &&
-   payload.algorithm == PPO_ALGORITHM
- else
-  payload.version == 6 && payload.protocol_version == 4 && payload.header_words == 22 &&
-   payload.entity_words == 19 && payload.entity_features == 52 &&
+  payload.protocol_version == 3 && payload.entity_words == 14 && payload.candidate_words == 12 &&
+   payload.candidate_features == 90 && payload.catalog_version == 10 &&
+   payload.reward_version == 4 && payload.policy_version == 4
+ elseif source_version == 6
+  payload.protocol_version == 4 && payload.entity_words == 19 && payload.entity_features == 52 &&
    payload.candidate_words == 12 && payload.candidate_features == 90 &&
-   payload.max_candidates == MAX_CANDIDATES && payload.catalog_version == 10 &&
-   payload.reward_version == 4 && payload.policy_version == 4 &&
-   payload.ppo_version == PPO_VERSION && payload.algorithm == PPO_ALGORITHM
+   payload.catalog_version == 10 && payload.reward_version == 4 && payload.policy_version == 4
+ else
+  source_version == 7 && payload.protocol_version == 5 && payload.entity_words == 19 &&
+   payload.entity_features == 64 && payload.candidate_words == 13 && payload.candidate_features == 115 &&
+   payload.catalog_version == 10 && payload.reward_version == 4 && payload.policy_version == 5
  end
- compatible && payload.update_count isa Integer && payload.update_count >= 0 ||
+ compatible && payload.version == source_version && payload.header_words == 22 &&
+  (!hasproperty(payload, :header_features) || payload.header_features === 22) &&
+  payload.max_candidates == MAX_CANDIDATES && payload.ppo_version == PPO_VERSION &&
+  isequal(payload.algorithm, PPO_ALGORITHM) && 0 <= payload.update_count <= typemax(Int) ||
   throw(ArgumentError("source checkpoint is not a compatible v$source_version policy"))
 
  policy = create_policy(; seed)
- legacy_entity_features = source_version == 6 ? 52 : 14
- legacy_candidate_features = source_version == 4 ? 12 : 90
- legacy = AiPolicy(policy.header_encoder, Dense(legacy_entity_features => EMBED_DIM, tanh),
-  Dense(legacy_candidate_features => EMBED_DIM, tanh), policy.score_head, policy.value_head)
+ # Load into the actual source widths. Unchanged layers are shared with the destination.
+ legacy_encoder(width) = Dense(zeros(Float32, EMBED_DIM, width), true, tanh)
+ entity_encoder = source_version == 7 ? policy.entity_encoder : legacy_encoder(source_version == 6 ? 52 : 14)
+ candidate_width = source_version == 4 ? 12 : Int(payload.candidate_features)
+ legacy = AiPolicy(legacy_encoder(22), entity_encoder, legacy_encoder(candidate_width),
+  policy.score_head, policy.value_head)
  try
   Flux.loadmodel!(legacy, payload.model_state)
  catch error
@@ -50,22 +51,31 @@ function _migrate_checkpoint_payload!(
    throw(ArgumentError("legacy optimizer state shape is incompatible"))
  end
 
- # Import old columns by their former meanings, never by a matching matrix shape.
- # v4/v5 first expand into the v6 feature layout; v6 then discards numeric IDs,
- # the changed goal ordinal, and the obsolete goal context before adding v7 inputs.
- old_entity = zeros(Float32, EMBED_DIM, 52)
- old_candidate = zeros(Float32, EMBED_DIM, 90)
- old_entity[:, 1:legacy_entity_features] .= legacy.entity_encoder.weight
- old_candidate[:, 1:legacy_candidate_features] .= legacy.candidate_encoder.weight
- policy.entity_encoder.weight[:, 1:47] .= old_entity[:, 2:48]
- policy.entity_encoder.weight[:, 48] .= 0.0f0
- policy.entity_encoder.weight[:, 49:51] .= old_entity[:, 50:52]
- policy.entity_encoder.weight[:, 52:64] .= 0.0f0
- policy.entity_encoder.bias .= legacy.entity_encoder.bias
- policy.candidate_encoder.weight[:, 1] .= old_candidate[:, 1]
- policy.candidate_encoder.weight[:, 2:88] .= old_candidate[:, 4:90]
- policy.candidate_encoder.weight[:, 89:end] .= 0.0f0
+ policy.header_encoder.weight[:, 1:22] .= legacy.header_encoder.weight
+ policy.header_encoder.weight[:, 23:end] .= 0f0
+ policy.header_encoder.bias .= legacy.header_encoder.bias
  policy.candidate_encoder.bias .= legacy.candidate_encoder.bias
+ inference_parity = source_version == 7
+ if inference_parity
+  # v8 only appends strategy and tactical features to v7's existing inputs.
+  policy.candidate_encoder.weight[:, 1:candidate_width] .= legacy.candidate_encoder.weight
+  policy.candidate_encoder.weight[:, candidate_width+1:end] .= 0f0
+  semantics = "v7 inputs preserved; strategy and tactical weights initialized to zero"
+ else
+  # v4-v6 used numeric IDs and references. Only v6 had the old goal ordinal
+  # and coordinates; keep the coordinates, not the ordinal.
+  retained = source_version == 6 ? 47 : 13
+  @views policy.entity_encoder.weight[:, 1:retained] .= legacy.entity_encoder.weight[:, 2:retained+1]
+  policy.entity_encoder.weight[:, retained+1:end] .= 0f0
+  if source_version == 6
+   @views policy.entity_encoder.weight[:, 49:51] .= legacy.entity_encoder.weight[:, 50:52]
+  end
+  policy.entity_encoder.bias .= legacy.entity_encoder.bias
+  @views policy.candidate_encoder.weight[:, 1] .= legacy.candidate_encoder.weight[:, 1]
+  @views policy.candidate_encoder.weight[:, 2:candidate_width-2] .= legacy.candidate_encoder.weight[:, 4:end]
+  policy.candidate_encoder.weight[:, candidate_width-1:end] .= 0f0
+  semantics = "legacy numeric entity slot and candidate actor/target references, changed goal ordinal discarded; semantic goal, verb-mask, strategy and tactical weights initialized to zero"
+ end
 
  # Adam's moments index the old columns; a shape-compatible state is still wrong.
  optimizer = Flux.setup(_ppo_optimizer(), policy)
@@ -74,11 +84,9 @@ function _migrate_checkpoint_payload!(
   migration_source=(version=source_version, source=abspath(source),
    catalog_version=Int(payload.catalog_version), reward_version=Int(payload.reward_version),
    policy_version=Int(payload.policy_version), update_count=Int(payload.update_count),
-   inference_parity=false,
-   feature_semantics="legacy numeric entity slot and candidate actor/target references, changed goal ordinal discarded; semantic goal and verb-mask weights initialized to zero",
-   previous_migration_source=previous))
+   inference_parity=inference_parity, feature_semantics=semantics, previous_migration_source=previous))
  return (source_version=source_version, source_update_count=Int(payload.update_count),
-  inference_parity=false, destination=destination)
+  inference_parity=inference_parity, destination=destination)
 end
 
 function _migrate_checkpoint!(source::AbstractString, destination::AbstractString;
@@ -90,8 +98,8 @@ function _migrate_checkpoint!(source::AbstractString, destination::AbstractStrin
  payload isa NamedTuple && hasproperty(payload, :version) ||
   throw(ArgumentError("legacy checkpoint must include a version"))
  version = payload.version
- version in (4, 5, 6) && (isnothing(source_version) || version == source_version) ||
-  throw(ArgumentError("source checkpoint is not a compatible v$(isnothing(source_version) ? "4, v5, or v6" : source_version) policy"))
+ version isa Integer && version in 4:7 && (isnothing(source_version) || version == source_version) ||
+  throw(ArgumentError("source checkpoint is not a compatible v$(isnothing(source_version) ? "4, v5, v6, or v7" : source_version) policy"))
  return _migrate_checkpoint_payload!(source, destination, payload, Int(version); seed)
 end
 
@@ -106,6 +114,9 @@ migrate_v5_checkpoint!(source::AbstractString, destination::AbstractString; seed
 
 migrate_v6_checkpoint!(source::AbstractString, destination::AbstractString; seed::Integer=DEFAULT_RANDOM_SEED) =
  _migrate_checkpoint!(source, destination; source_version=6, seed)
+
+migrate_v7_checkpoint!(source::AbstractString, destination::AbstractString; seed::Integer=DEFAULT_RANDOM_SEED) =
+ _migrate_checkpoint!(source, destination; source_version=7, seed)
 
 # The coordinator's complete stdlib-only JSON parser also reads offline labels.
 # Only top-level `state` and `selected` are authoritative; nested command
@@ -234,7 +245,7 @@ end
 # only. Never use the validation split to choose scales, or change the wire
 # features used by the game, PPO and existing checkpoints.
 function _demonstration_scales(training, batch_size)
- scales = map(n -> zeros(Float32, n), (STATE_HEADER_WORDS, ENTITY_FEATURE_COUNT, CANDIDATE_FEATURE_COUNT))
+ scales = map(n -> zeros(Float32, n), (HEADER_FEATURE_COUNT, ENTITY_FEATURE_COUNT, CANDIDATE_FEATURE_COUNT))
  for indices in Iterators.partition(eachindex(training), batch_size)
   batch = _demonstration_batch(training, indices)
   for (peak, matrix) in zip(scales, _demo_inputs(batch)), col in axes(matrix, 2), row in axes(matrix, 1)

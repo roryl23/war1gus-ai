@@ -220,7 +220,7 @@ Later fits can take the previous fitted v8 output as their source
 for iterative refinement, always writing a distinct fresh destination.
 Demonstration JSONL events must supply freshly collected full state5 packed
 states and zero-based selected indices; old state4 rows cannot be padded.
-`offline_fit.jl` accepts plain `.jsonl` and Zstandard `.jsonl.zst` files.
+`offline_fit.jl` accepts `.jsonl`, `.jsonl.zst` and packed `.w1replay.zst` files.
 Optional `--wait-stride N` keeps the first and every Nth subsequent actor
 Wait in each input game, without dropping productive decisions or their
 target stages. The default (`1`) keeps every row.
@@ -321,6 +321,29 @@ the full labels remain available. To compare the first fit against the PPO
 baseline instead, omit `refine` and evaluate `$BASELINE` against
 `$TRAIN_RUN/candidate.jls`.
 
+For **repeated fitting** without running the teacher again, create a replay
+once from those two training directories. This also works with v7 state5
+collections; migrate the source PPO checkpoint separately. Use a fresh
+destination for each refit:
+
+```sh
+julia --project=. competence.jl replay "$TRAIN_RUN" "$REFINED_RUN" "$RUN/replay"
+julia --project=. competence.jl refit "$BASELINE" "$RUN/replay" "$RUN/refit"
+julia --project=. competence.jl develop "$DATA" "$ENGINE" "$AI_BINARY" \
+  "$RUN/refit/candidate.jls" "$RUN/dev"
+```
+
+`replay` reads only the 100 scheduled training games in order. It writes a
+Zstandard stream of validated state5 words, selections, stage and command
+labels, with game boundaries and a separate source and replay SHA-256
+manifest. No model-specific features, engine logs or evaluation games go
+into the replay. Keep the original reports and corpora as evidence. `refit`
+checks the replay digest and applies the same joint fit as `refine`.
+For alternative hyperparameters, pass `training.w1replay.zst` directly to
+`offline_fit.jl`. `develop` plays eight shorter, teacher-free games
+(seeds 19940–19947, 10400 cycles) for model selection, not promotion.
+Choose the candidate before starting the paired evaluation.
+
 **Storage:** `competence.jl` and `curriculum.jl --scenario match` use zstd
 for reports, corpora, summaries and match logs. Live `.jls` checkpoints
 stay in the binary format the game loads. Keep `capabilities.result.json.zst`
@@ -333,8 +356,8 @@ retain their transcript for diagnosis. Training streams the game files in
 order without writing a combined dataset. Earlier uncompressed training
 directories are also accepted. `zstd -dc FILE.zst` streams a file to stdout.
 
-Evaluation freezes both policies. Each plays 16 games on eight unseen seeds
-(34308–34315), each with the same seat and opponent on two starts: 64×64
+Evaluation freezes both policies. Each plays 16 games on eight held-out seeds
+(38060–38067), each with the same seat and opponent on two starts: 64×64
 with three workers and a road, and 128×128 with five workers and no road.
 Each start covers both races, all four seats and both opponent types.
 `baseline/results.json.zst` and `candidate/results.json.zst` link
