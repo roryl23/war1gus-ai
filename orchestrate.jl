@@ -636,7 +636,18 @@ function run_one_match(options, match, output, output_lock)
  end
  record_type = options.mode == "evaluate" ? "evaluation_record" : "training_record"
  emit!(output, output_lock, record_type; match_id=match.match_id, record=terminal)
- emit!(output, output_lock, "match_complete"; match_id=match.match_id, log_path=paths.child_log, performance)
+ log_path = paths.child_log
+ if get(options, :compact, false)
+  # The engine and server have exited and their receipts have been checked.
+  # Only archive files in this match's private directory.
+  for (directory, _, files) in walkdir(paths.root), file in files
+   endswith(file, ".log") || endswith(file, ".jsonl") || continue
+   path = joinpath(directory, file)
+   archived = pack_log(path)
+   path == paths.child_log && !isnothing(archived) && (log_path = archived)
+  end
+ end
+ emit!(output, output_lock, "match_complete"; match_id=match.match_id, log_path, performance)
  return evaluation
 end
 
@@ -672,13 +683,11 @@ function validate_selected_maps(options)
  end
  return nothing
 end
-function run_orchestration(options; output_created=Ref(false))
+function run_orchestration(options; output_created=Ref(false), runtime=nothing)
  ispath(options.output) && throw(ArgumentError("output already exists; use a fresh run path: $(options.output)"))
  validate_runtime_paths(options)
- return mktempdir(; prefix="war1gus-rollout-") do home
-  runtime = overlay_runtime(options.data_dir, mkpath(joinpath(home, "stratagus")))
-  run_schedule(merge(options, (; data_dir=runtime)), output_created)
- end
+ launch(assets) = run_schedule(merge(options, (; data_dir=assets)), output_created)
+ return isnothing(runtime) ? with_runtime(launch, options.data_dir) : launch(runtime)
 end
 
 function run_schedule(options, output_created)

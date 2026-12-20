@@ -2,5 +2,5 @@
 /result
 /result-*
 /.julia/
-/ai-training/
-/ai-evaluation/
+/ai-training
+/ai-evaluation

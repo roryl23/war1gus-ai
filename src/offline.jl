@@ -189,18 +189,29 @@ function _demonstration_record(line::AbstractString, line_number::Int)
   command_verb=String(verb), command_identity=identity)
 end
 
-function read_demonstrations(path::AbstractString)
+const DemonstrationSources = Union{AbstractString,AbstractVector{<:AbstractString}}
+
+include("replay.jl")
+
+function read_demonstrations(sources::DemonstrationSources; wait_stride::Int=1)
+ wait_stride > 0 || throw(ArgumentError("wait_stride must be positive"))
  samples = NamedTuple{(:observation, :selected, :stage, :command_verb, :command_identity),
   Tuple{StateObservation,Int,String,String,String}}[]
- open(path) do io
-  for (index, line) in enumerate(eachline(io))
-   sample = _demonstration_record(line, index)
-   if !isnothing(sample)
-    push!(samples, sample)
+ # Preserve input order and begin each game with its first proven Wait.
+ # Keep all stages of productive commands, including coordinate selections.
+ paths = sources isa AbstractString ? (sources,) : sources
+ waits = Ref(0)
+ for path in paths
+  _foreach_demonstration(path) do sample, new_game
+   new_game && (waits[] = 0)
+   if sample.stage == "actor" && sample.selected == 0
+    waits[] += 1
+    iszero((waits[] - 1) % wait_stride) || return
    end
+   push!(samples, sample)
   end
  end
- isempty(samples) && throw(ArgumentError("no war1gus-ai.demonstration records in $path"))
+ isempty(samples) && throw(ArgumentError("no demonstration sources"))
  return samples
 end
 
@@ -406,15 +417,17 @@ function _sample_demonstrations(sampler, rng::AbstractRNG, count::Int)::Vector{I
  return sampled
 end
 
-function fit_demonstrations!(corpus::AbstractString, source::AbstractString, destination::AbstractString;
+function fit_demonstrations!(corpus::DemonstrationSources, source::AbstractString, destination::AbstractString;
  epochs::Int=3, batch_size::Int=32, seed::Integer=DEFAULT_RANDOM_SEED,
- learning_rate::Float32=1.0f-3, heldout_fraction::Float64=0.1, normalize_inputs::Bool=false)
+ learning_rate::Float32=1.0f-3, final_learning_rate::Float32=learning_rate,
+ heldout_fraction::Float64=0.1, normalize_inputs::Bool=false, wait_stride::Int=1)
  epochs > 0 && batch_size > 0 && 0 < heldout_fraction < 1 &&
-  isfinite(learning_rate) && learning_rate > 0 || throw(ArgumentError("invalid offline fit options"))
+  isfinite(learning_rate) && 0 < final_learning_rate <= learning_rate &&
+  (epochs > 1 || final_learning_rate == learning_rate) || throw(ArgumentError("invalid offline fit options"))
  isfile(source) || throw(ArgumentError("explicit current-schema source checkpoint is required"))
  ispath(destination) && throw(ArgumentError("offline fit output already exists: $destination"))
  source_payload = open(deserialize, source)
- samples = read_demonstrations(corpus)
+ samples = read_demonstrations(corpus; wait_stride)
  length(samples) >= 2 || throw(ArgumentError("offline fit requires at least two demonstrations for heldout evaluation"))
  policy = create_policy(; seed)
  restored = _restore_policy_checkpoint!(source_payload, policy, Flux.setup(_ppo_optimizer(), policy))
@@ -431,7 +444,11 @@ function fit_demonstrations!(corpus::AbstractString, source::AbstractString, des
  end
  optimizer = Flux.setup(Flux.Adam(learning_rate), policy)
  history = NamedTuple[]
- for epoch in 1:epochs
+ # Reduce the size of late updates without restarting Adam's moments.
+ for (epoch, rate) in enumerate(range(learning_rate, final_learning_rate; length=epochs))
+  if epoch > 1 && final_learning_rate != learning_rate
+   Flux.adjust!(optimizer, rate)
+  end
   sampled = _sample_demonstrations(sampler, rng, length(training))
   for first_index in 1:batch_size:length(sampled)
    indices = @view sampled[first_index:min(first_index + batch_size - 1, length(sampled))]
@@ -442,7 +459,7 @@ function fit_demonstrations!(corpus::AbstractString, source::AbstractString, des
    isfinite(result.val) || throw(ArgumentError("offline training produced nonfinite loss"))
    Flux.update!(optimizer, policy, result.grad[1])
   end
-  push!(history, (epoch=epoch, train=_demonstration_metrics(policy, training; batch_size, scales),
+  push!(history, (epoch=epoch, learning_rate=rate, train=_demonstration_metrics(policy, training; batch_size, scales),
    heldout=_demonstration_metrics(policy, validation; batch_size, scales)))
  end
  if normalize_inputs

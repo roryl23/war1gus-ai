@@ -53,7 +53,10 @@ local function awaitingAttack(actor)
    return attack
 end
 local jobAction = {['build-at'] = 17, train = 10, research = 12}
-local function productKey(offer)
+local function productKey(offer, scenario)
+   -- Native train births identify their producer. In matches only the actor
+   -- lock is needed; two barracks can train the same unit concurrently.
+   if scenario == 'match' and offer.verb == 'train' then return end
    if offer.verb == 'build-at' or offer.verb == 'train' or offer.verb == 'research' then
       return offer.verb .. ':' .. tostring(type(offer.argument) == 'table' and offer.argument.type or offer.argument)
    end
@@ -83,8 +86,8 @@ local function offerKey(offer)
    end
    return tostring(offer.actor) .. ':' .. offer.verb .. ':' .. tostring(arg or '')
 end
-local function available(player, command)
-   local key = productKey(command)
+local function available(player, command, scenario)
+   local key = productKey(command, scenario)
    return not pendingActors[command.actor] and not (key and pendingProducts[key]) and
       not rejectedOffers[offerKey(command)] and AiCanPublishCommandBatch(player, {command})
 end
@@ -705,6 +708,232 @@ local function tactical(config)
    end
 end
 
+local function gatherWood(player, worker, radiusLimit)
+   local x, y = variable(worker, 'PosX'), variable(worker, 'PosY')
+   for radius = 1, radiusLimit do
+      for dx = -radius, radius do
+         local dyStep = math.abs(dx) == radius and 1 or 2 * radius
+         for dy = -radius, radius, dyStep do
+            if x + dx >= 0 and y + dy >= 0 and
+               x + dx < Map.Info.MapWidth and y + dy < Map.Info.MapHeight and
+               GetTileTerrainHasFlag(x + dx, y + dy, 'forest') then
+               local offer = command(worker, 'resource-location', {x + dx, y + dy})
+               if available(player, offer) then return offer end
+            end
+         end
+      end
+   end
+end
+
+local function matchAttack(player, frontliners)
+   -- Finish live attacks instead of replacing them as a nearer unit passes.
+   local enemies
+   for _, actor in ipairs(frontliners) do
+      if GetUnitVariable(actor, 'Idle') and not awaitingAttack(actor) then
+         if not enemies then
+            enemies = {}
+            for opponent = 0, 3 do
+               if opponent ~= player and Players[player]:IsEnemy(Players[opponent]) then
+                  for _, enemy in ipairs(units(opponent)) do
+                     if AiUnitOnMap(enemy) and variable(enemy, 'HitPoints') > 0 and
+                        GetUnitVariable(enemy, 'Active') then
+                        enemies[#enemies + 1] = enemy
+                     end
+                  end
+               end
+            end
+         end
+         local best, priority, distance
+         for _, target in ipairs(enemies) do
+            local d = tileDistance(actor, target)
+            local ident = GetUnitVariable(target, 'Ident')
+            local worker = ident == 'unit-peon' or ident == 'unit-peasant'
+            local threat = d <= 8 and not worker and GetUnitTypeData(ident, 'CanAttack')
+            local production = ident == 'unit-orc-barracks' or ident == 'unit-human-barracks' or
+               ident == 'unit-orc-town-hall' or ident == 'unit-human-town-hall'
+            local rank = threat and 1 or production and 2 or
+               GetUnitTypeData(ident, 'Building') and 3 or 4
+            if not best or rank < priority or rank == priority and d < distance then
+               local offer = command(actor, 'attack', target)
+               if available(player, offer) then best, priority, distance = offer, rank, d end
+            end
+         end
+         if best then return best end
+      end
+   end
+end
+
+local function matchProposal(config, workers, hall, commitments, freeGold, freeWood)
+   local player, race = config.player, config.race
+   if ready(player, hall) == 0 then return end
+   local farm = 'unit-' .. race .. '-farm'
+   local barracks = 'unit-' .. race .. '-barracks'
+   local front = race == 'human' and 'unit-footman' or 'unit-grunt'
+   local goldHarvest, woodHarvest, harvesting = 0, 0, 0
+   local idle, builders = {}, {}
+   local building = #commitments > 0
+   for _, worker in ipairs(workers) do
+      local action = variable(worker, 'CurrentAction')
+      if action == 20 then
+         harvesting = harvesting + 1
+         local kind = variable(worker, 'CurrentOrderResource')
+         if kind == 1 then goldHarvest = goldHarvest + 1 end
+         if kind == 2 then woodHarvest = woodHarvest + 1 end
+      elseif action == 17 and not pendingActors[worker] and AiUnitOnMap(worker) then
+         -- A build started by the model has no teacher trial. Respect its
+         -- unspent cost and wait for the foundation before adding another.
+         local ident = GetUnitVariable(worker, 'CurrentOrderArgument')
+         if ident and ident ~= '' then
+            building = true
+            freeGold = freeGold - GetUnitTypeData(ident, 'Costs', 'gold')
+            freeWood = freeWood - GetUnitTypeData(ident, 'Costs', 'wood')
+         end
+      end
+      if not pendingActors[worker] and AiUnitOnMap(worker) and
+         variable(worker, 'ResourcesHeld') == 0 then
+         if action == 20 then
+            builders[#builders + 1] = worker
+         elseif GetUnitVariable(worker, 'Idle') then
+            idle[#idle + 1] = worker
+         end
+      end
+   end
+
+   -- Assign the first two miners and a woodcutter before scaling up. A
+   -- returning builder or fresh trainee fills a missing resource first.
+   local goldTarget = math.min(#workers >= 5 and 3 or 2, math.max(1, #workers - 1))
+   local wantGold = goldHarvest < goldTarget and (goldHarvest < 2 or woodHarvest > 0) or
+      woodHarvest >= 2
+   if #idle > 0 and wantGold and not pendingProducts.resource then
+      local mines = {}
+      for _, mine in ipairs(units('any', 'unit-gold-mine')) do
+         if AiUnitOnMap(mine) and variable(mine, 'ResourcesHeld') > 0 then
+            mines[#mines + 1] = mine
+         end
+      end
+      for _, worker in ipairs(idle) do
+         local mine = nearest(worker, mines)
+         local offer = mine and command(worker, 'resource', mine)
+         if offer and available(player, offer) then return offer end
+      end
+   end
+   if #workers > 1 and (not wantGold or woodHarvest == 0) and
+      not pendingProducts['resource-location'] then
+      for _, worker in ipairs(idle) do
+         local offer = gatherWood(player, worker, math.max(Map.Info.MapWidth, Map.Info.MapHeight))
+         if offer then return offer end
+      end
+   end
+
+   local halls, producers = units(player, hall), units(player, barracks)
+   local space = GetPlayerData(player, 'Supply') - GetPlayerData(player, 'Demand')
+   local trainingFront = false
+   for _, producer in ipairs(producers) do
+      if variable(producer, 'CurrentAction') == 10 then
+         space = space - 1
+         if GetUnitVariable(producer, 'CurrentOrderArgument') == front then trainingFront = true end
+      end
+   end
+   for _, producer in ipairs(halls) do
+      if variable(producer, 'CurrentAction') == 10 then space = space - 1 end
+   end
+   local function affordable(ident, reserve)
+      local gold = GetUnitTypeData(ident, 'Costs', 'gold')
+      local wood = GetUnitTypeData(ident, 'Costs', 'wood')
+      if reserve then
+         gold = gold + reserve * GetUnitTypeData(front, 'Costs', 'gold')
+         wood = wood + reserve * GetUnitTypeData(front, 'Costs', 'wood')
+      end
+      return freeGold >= gold and freeWood >= wood
+   end
+   local function train(slots, ident, reserve)
+      if space <= 0 or not affordable(ident, reserve) then return end
+      for _, producer in ipairs(slots) do
+         if GetUnitVariable(producer, 'Idle') then
+            local offer = command(producer, 'train', ident)
+            if available(player, offer, config.scenario) then return offer end
+         end
+      end
+   end
+   local function build(ident)
+      if building or #workers == 0 or pendingProducts['build-at:' .. ident] or
+         #units(player, ident) > ready(player, ident) or not affordable(ident) or
+         not catalog(player, config.worker, 'build-at', ident) or
+         not AiCanProduceType(player, ident) then return end
+      local legalSite
+      local function tryBuilder(builder)
+         local offer = site(player, builder, ident, config, false, commitments)
+         if not offer and not legalSite then
+            legalSite = site(player, builder, ident, config, true) or false
+         end
+         return offer
+      end
+      for _, builder in ipairs(idle) do
+         local offer = tryBuilder(builder)
+         if offer then return offer end
+      end
+      if harvesting > 1 then
+         for _, builder in ipairs(builders) do
+            local kind = variable(builder, 'CurrentOrderResource')
+            if kind == 1 and goldHarvest > 1 or kind == 2 and woodHarvest > 1 or harvesting == 2 then
+               local offer = tryBuilder(builder)
+               if offer then return offer end
+            end
+         end
+      end
+      return nil, legalSite == false and ident or nil
+   end
+   local readyBarracks = ready(player, barracks)
+   -- Once production exists, an idle line takes priority over expansion.
+   if readyBarracks > 0 and catalog(player, barracks, 'train', front) then
+      local offer = train(producers, front)
+      if offer then return offer end
+   end
+   -- Harvesters cannot legally switch resources through the staged menus.
+   -- When all are busy, train an empty worker or let needed construction
+   -- release a spare collector; never stop an order or discard its cargo.
+   local missing = harvesting == #workers and (goldHarvest == 0 or woodHarvest == 0)
+   if #workers < 5 or missing then
+      local offer = train(halls, config.worker)
+      if offer then return offer end
+   end
+   local blockedBuilding
+   if space <= 3 and (space <= 0 or readyBarracks > 0 or ready(player, farm) == 0) then
+      local offer, blocked = build(farm)
+      if offer then return offer end
+      blockedBuilding = blocked
+   end
+   local frontliners = units(player, front)
+   -- Expand only a working line with an established army, income and
+   -- enough uncommitted resources to refill both producers immediately.
+   local expand = not blockedBuilding and readyBarracks == 1 and trainingFront and #frontliners >= 2 and
+      goldHarvest >= 3 and woodHarvest >= 1 and #workers >= 5 and
+      space >= 2 and affordable(barracks, 2)
+   if readyBarracks == 0 or expand then
+      local offer, blocked = build(barracks)
+      if offer then return offer end
+      blockedBuilding = blockedBuilding or blocked
+   end
+   if blockedBuilding and catalog(player, hall, 'build-at', 'unit-road') and
+      freeGold >= GetUnitTypeData(blockedBuilding, 'Costs', 'gold') +
+         GetUnitTypeData('unit-road', 'Costs', 'gold') and
+      freeWood >= GetUnitTypeData(blockedBuilding, 'Costs', 'wood') +
+         GetUnitTypeData('unit-road', 'Costs', 'wood') and
+      AiCanProduceType(player, 'unit-road') then
+      for _, producer in ipairs(halls) do
+         if GetUnitVariable(producer, 'Idle') then
+            local offer = site(player, producer, 'unit-road', config, false, commitments)
+            if offer then return offer end
+         end
+      end
+   end
+   if #workers >= 5 and #workers < 7 and space > 2 and trainingFront and #frontliners > 0 then
+      local offer = train(halls, config.worker, readyBarracks)
+      if offer then return offer end
+   end
+   return matchAttack(player, frontliners)
+end
+
 local function suggest(config, pending)
    local player, race = config.player, config.race
    local workers = units(player, config.worker)
@@ -722,7 +951,9 @@ local function suggest(config, pending)
    -- workers to a mine from a hall-less start and strand their cargo there.
    if #units(player, hall) == 0 then
       for _, worker in ipairs(workers) do
-         if GetUnitVariable(worker, 'Idle') or variable(worker, 'CurrentAction') == 20 then
+         if (GetUnitVariable(worker, 'Idle') or variable(worker, 'CurrentAction') == 20) and
+            (config.scenario ~= 'match' or
+               AiUnitOnMap(worker) and variable(worker, 'ResourcesHeld') == 0) then
             if not awaitingFoundation and
                catalog(player, config.worker, 'build-at', config.first_hall) and
                AiCanProduceType(player, config.first_hall) and
@@ -748,147 +979,29 @@ local function suggest(config, pending)
          end
       end
    end
-   local mines = units('any', 'unit-gold-mine')
-   -- Keep the last collector working. Match maintenance distinguishes the
-   -- observed native gold/wood orders; fixture sequencing stays unchanged.
-   local harvesting, goldHarvest, woodHarvest = 0, 0, 0
-   for _, worker in ipairs(workers) do
-      if variable(worker, 'CurrentAction') == 20 then
-         harvesting = harvesting + 1
-         if config.scenario == 'match' then
-            local kind = variable(worker, 'CurrentOrderResource')
-            if kind == 1 then goldHarvest = goldHarvest + 1 end
-            if kind == 2 then woodHarvest = woodHarvest + 1 end
-         end
-      end
+   if config.scenario == 'match' then
+      return matchProposal(config, workers, hall, commitments, freeGold, freeWood)
    end
-   local requiredGoldWorkers = config.scenario == 'match' and
-      math.min(2, math.max(1, #workers - 1)) or
-      math.min(2, math.max(0, #workers - 1))
+   local mines = units('any', 'unit-gold-mine')
+   local harvesting = 0
    for _, worker in ipairs(workers) do
-      if GetUnitVariable(worker, 'Idle') and
-         (config.scenario == 'match' and goldHarvest or harvesting) < requiredGoldWorkers then
+      if variable(worker, 'CurrentAction') == 20 then harvesting = harvesting + 1 end
+   end
+   local requiredGoldWorkers = math.min(2, math.max(0, #workers - 1))
+   for _, worker in ipairs(workers) do
+      if GetUnitVariable(worker, 'Idle') and harvesting < requiredGoldWorkers then
          local mine = nearest(worker, mines)
          local offer = mine and command(worker, 'resource', mine)
          if offer and available(player, offer) then return offer end
       end
    end
-   if (#workers > 2 or config.scenario == 'match' and #workers > 1) and
-      (config.scenario == 'match' and woodHarvest == 0 or
-       harvesting < #workers or resource(player, 'wood') < 500) then
+   if #workers > 2 and (harvesting < #workers or resource(player, 'wood') < 500) then
       for _, worker in ipairs(workers) do
          if GetUnitVariable(worker, 'Idle') then
-            for radius = 1, 16 do
-               local x, y = variable(worker, 'PosX'), variable(worker, 'PosY')
-               for dx = -radius, radius do
-                  for dy = -radius, radius do
-                     if math.max(math.abs(dx), math.abs(dy)) == radius and
-                        x + dx >= 0 and y + dy >= 0 and
-                        x + dx < Map.Info.MapWidth and y + dy < Map.Info.MapHeight and
-                        GetTileTerrainHasFlag(x + dx, y + dy, 'forest') then
-                        local offer = command(worker, 'resource-location', {x + dx, y + dy})
-                        if available(player, offer) then return offer end
-                     end
-                  end
-               end
-            end
-         end
-      end
-   end
-   if config.scenario == 'match' then
-      -- Unlike capability fixtures, a match has no finite roster or research
-      -- checklist. Maintain a legal production line from live demand and jobs.
-      if ready(player, hall) == 0 then return end
-      local farm = 'unit-' .. race .. '-farm'
-      local barracks = 'unit-' .. race .. '-barracks'
-      local front = race == 'human' and 'unit-footman' or 'unit-grunt'
-      local function build(ident)
-         if awaitingFoundation or #workers == 0 or
-            #units(player, ident) > ready(player, ident) or
-            not catalog(player, config.worker, 'build-at', ident) or
-            not AiCanProduceType(player, ident) or not canCommit(ident) then return end
-         local legalSite = false
-         for _, builder in ipairs(workers) do
-            if site(player, builder, ident, config, true) then legalSite = true end
-            if GetUnitVariable(builder, 'Idle') or
-               variable(builder, 'CurrentAction') == 20 and harvesting > 1 then
-               local offer = site(player, builder, ident, config, false, commitments)
-               if offer then return offer end
-            end
-         end
-         return nil, not legalSite and ident or nil
-      end
-      if #workers < 5 then
-         for _, producer in ipairs(units(player, hall)) do
-            local offer = command(producer, 'train', config.worker)
-            if GetUnitVariable(producer, 'Idle') and canCommit(config.worker) and
-               available(player, offer) then return offer end
-         end
-      end
-      local blockedBuilding
-      if GetPlayerData(player, 'Demand') + 3 >= GetPlayerData(player, 'Supply') then
-         local offer, blocked = build(farm)
-         if offer then return offer end
-         blockedBuilding = blocked
-      end
-      if ready(player, barracks) == 0 then
-         local offer, blocked = build(barracks)
-         if offer then return offer end
-         blockedBuilding = blockedBuilding or blocked
-      end
-      if blockedBuilding then
-         local roadBuilder = units(player, hall)[1]
-         local needRoad = roadBuilder and
-            catalog(player, hall, 'build-at', 'unit-road') and
-            freeGold >= GetUnitTypeData(blockedBuilding, 'Costs', 'gold') +
-               GetUnitTypeData('unit-road', 'Costs', 'gold') and
-            freeWood >= GetUnitTypeData(blockedBuilding, 'Costs', 'wood')
-         if needRoad and GetUnitVariable(roadBuilder, 'Idle') and
-            AiCanProduceType(player, 'unit-road') then
-            -- Only a genuinely missing legal footprint warrants a new road.
-            local offer = site(player, roadBuilder, 'unit-road', config, false, commitments)
+            local offer = gatherWood(player, worker, 16)
             if offer then return offer end
          end
       end
-      -- A busy barracks already has a native training job. Once it is idle,
-      -- another frontliner can be requested regardless of the standing count.
-      if ready(player, barracks) > 0 and
-         catalog(player, barracks, 'train', front) and canCommit(front) then
-         for _, producer in ipairs(units(player, barracks)) do
-            local offer = command(producer, 'train', front)
-            if GetUnitVariable(producer, 'Idle') and available(player, offer) then
-               return offer
-            end
-         end
-      end
-      local frontliners = units(player, front)
-      local enemies = {}
-      for opponent = 0, 3 do
-         if opponent ~= player and Players[player]:IsEnemy(Players[opponent]) then
-            for _, enemy in ipairs(units(opponent)) do
-               if AiUnitOnMap(enemy) and variable(enemy, 'HitPoints') > 0 and
-                  GetUnitVariable(enemy, 'Active') then
-                  enemies[#enemies + 1] = enemy
-               end
-            end
-         end
-      end
-      for _, actor in ipairs(frontliners) do
-         if GetUnitVariable(actor, 'Idle') then
-            -- The target is an actual extant enemy unit/building, never a
-            -- generator coordinate or a cycle-triggered synthetic objective.
-            local best, distance
-            for _, target in ipairs(enemies) do
-               local offer = command(actor, 'attack', target)
-               local d = tileDistance(actor, target)
-               if (not distance or d < distance) and available(player, offer) then
-                  best, distance = offer, d
-               end
-            end
-            if best then return best end
-         end
-      end
-      return
    end
    -- Preserve the seeded technology witnesses until actual train/research jobs
    -- finish; a distant passive opponent is not an urgent combat opportunity.
@@ -1707,12 +1820,12 @@ function War1gusCurriculumInstall(config)
    observeUnits(false)
    local function retireTrial(key, trial)
       pendingActors[trial.command.actor] = nil
-      local product = productKey(trial.command)
+      local product = productKey(trial.command, config.scenario)
       if product then pendingProducts[product] = nil end
       pending[key] = nil
    end
    local function trialNoEffect(key, trial, reason, reject)
-      event('command_no_effect', {key = key, cycle = GameCycle,
+      event('command_no_effect', {key = trial.spec.key, cycle = GameCycle,
          attempt_cycle = trial.attempt_cycle, publication_cycle = trial.cycle,
          attempt_id = trial.attempt_id, demonstration_id = trial.demonstration_id,
          mode = config.mode, reason = reason})
@@ -1806,7 +1919,7 @@ function War1gusCurriculumInstall(config)
          local unitEvidence = unitTrial(trial) and completedUnit(trial)
          if after ~= nil and (unitEvidence or
             not unitTrial(trial) and changed(trial.spec, trial.before, after)) then
-            event('command_effect', {key = key, cycle = GameCycle,
+            event('command_effect', {key = trial.spec.key, cycle = GameCycle,
                attempt_cycle = trial.attempt_cycle, publication_cycle = trial.cycle,
                attempt_id = trial.attempt_id, demonstration_id = trial.demonstration_id,
                actor = trial.command.actor, target = trial.target_slot or -1,
@@ -1986,7 +2099,11 @@ function War1gusCurriculumInstall(config)
                local targetBefore = targetSlot and targetValue(spec, targetSlot)
                local modeBefore = spec.kind == 'mode' and
                   (GetUnitVariable(proposal.actor, 'Ident') == spec.id and 1 or 0) or nil
-               pending[spec.key] = {spec = spec,
+               -- Keep the public capability key unchanged even when multiple
+               -- producers have independent trials for the same native birth.
+               local key = config.scenario == 'match' and proposal.verb == 'train' and
+                  proposal.actor or spec.key
+               pending[key] = {spec = spec,
                   before = isRoad and roadAt(arg.x, arg.y) or targetBefore or modeBefore or
                      snapshot(config.player, spec),
                   target_slot = targetBefore and targetSlot or nil,
@@ -2001,7 +2118,7 @@ function War1gusCurriculumInstall(config)
          end
          if matched then
             pendingActors[proposal.actor] = true
-            local product = productKey(proposal)
+            local product = productKey(proposal, config.scenario)
             if product then pendingProducts[product] = true end
          end
          return true
@@ -2167,7 +2284,7 @@ function War1gusCurriculumInstall(config)
                   event('job_exit', {cycle = execution.cycle,
                      attempt_cycle = trial.attempt_cycle, publication_cycle = trial.cycle,
                      attempt_id = trial.attempt_id, demonstration_id = trial.demonstration_id,
-                     key = key, actor = trial.command.actor, verb = verb,
+                     key = trial.spec.key, actor = trial.command.actor, verb = verb,
                      unit = execution.unit, stage = 'unit-ready'})
                end
                if unitTrial(trial) and execution.owner == config.player and
@@ -2275,7 +2392,7 @@ function War1gusCurriculumInstall(config)
                      event('job_entry', {cycle = GameCycle,
                         attempt_cycle = trial.attempt_cycle, publication_cycle = trial.cycle,
                         attempt_id = trial.attempt_id, demonstration_id = trial.demonstration_id,
-                        key = key, actor = slot, verb = trial.command.verb,
+                        key = trial.spec.key, actor = slot, verb = trial.command.verb,
                         action = action, stage = 'actor-order'})
                   end
                elseif trial.job_started and not trial.job_exited then
@@ -2283,7 +2400,7 @@ function War1gusCurriculumInstall(config)
                   event('job_exit', {cycle = GameCycle,
                      attempt_cycle = trial.attempt_cycle, publication_cycle = trial.cycle,
                      attempt_id = trial.attempt_id, demonstration_id = trial.demonstration_id,
-                     key = key, actor = slot, verb = trial.command.verb,
+                     key = trial.spec.key, actor = slot, verb = trial.command.verb,
                      action = action, stage = 'actor-order'})
                end
             end

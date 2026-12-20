@@ -43,17 +43,20 @@ end
 
 league_counts() = obj(matches=0, wins=0, losses=0, draws=0, timeouts=0)
 
-function league_evaluation(path)
+league_evaluation(path) = read_artifact(io -> league_evaluation(io, path), path)
+
+function league_evaluation(io, path)
     schedule = NamedTuple[]
     seats = Dict{String,Vector{Int}}()
     seeds = Set{Int}()
     # Workers may finish out of order. Only the next receipt for each match is legal.
     pending = Dict{String,Tuple{Int,String}}()
     score = league_counts()
+    activity = obj(games_producing_units=0, produced_units=0, completed_buildings=0, kills=0, razings=0)
     per_map = Dict{String,Dict{String,Any}}()
     phase = :schedule
     settings = policy = nothing
-    for (line_number, line) in enumerate(eachline(path))
+    for (line_number, line) in enumerate(eachline(io))
         source = "$path:$line_number"
         event = child_json_object(line)
         isnothing(event) && throw(ArgumentError("invalid evaluation event at $source"))
@@ -83,7 +86,14 @@ function league_evaluation(path)
                     throw(ArgumentError("not the scheduled evaluation at $source"))
                 pending[id] = (index, "evaluation_record")
             elseif kind == "evaluation_record"
-                result = league_outcome(field(event, "record"), row, source)
+                record = field(event, "record")
+                result = league_outcome(record, row, source)
+                for key in ("produced_units", "completed_buildings", "kills", "razings")
+                    value = field(record, key)
+                    value isa Int && value >= 0 || throw(ArgumentError("invalid $key at $source"))
+                    activity[key] += value
+                end
+                activity["games_producing_units"] += record["produced_units"] > 0
                 for counts in (score, get!(league_counts, per_map, row.map))
                     counts["matches"] += 1
                     counts[result] += 1
@@ -114,6 +124,7 @@ function league_evaluation(path)
     phase == :done || throw(ArgumentError("incomplete evaluation: $path"))
     all(n -> n * 4 * length(seats) == length(schedule), Iterators.flatten(values(seats))) ||
         throw(ArgumentError("expected equal coverage of all four seats on every map: $path"))
+    score["activity"] = activity
     score["checkpoint_sha256"] = policy.checkpoint
     score["snapshot_sha256"] = policy.snapshot
     return schedule, score

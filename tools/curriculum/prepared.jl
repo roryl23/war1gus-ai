@@ -206,12 +206,12 @@ function execute_prepared_stage(args, runtime, user, stage, startup; save=nothin
     isnothing(save) || (command = `$command -G $save`)
     stdout_path = joinpath(args.output, "$stage.stdout")
     status = run_engine(command, env, stdout_path, joinpath(args.output, "$stage.stderr"), 1200)
-    return status, parse_events(eachline(stdout_path))
+    return status, read_events(stdout_path)
 end
 
 function cancellation_preparation(args, prepared, status, events)
     model = joinpath(args.output, "prepare.model.jsonl")
-    if isfile(model) && !isempty(parse_events(eachline(model)))
+    if isfile(model) && !isempty(read_events(model))
         throw(ArgumentError("preparation unexpectedly started a model server"))
     end
     starts = [e for e in events if e["type"] == "curriculum_preparation_start"]
@@ -282,7 +282,7 @@ function check_prepared_restore(args, ready, status, events, control)
 end
 
 function check_greedy_evaluation(args, checkpoint_path, events, log_name; require_terminal)
-    model = parse_events(eachline(joinpath(args.output, log_name)))
+    model = read_events(joinpath(args.output, log_name))
     greedy(e) = e["type"] == "league_configuration" && field(e, "snapshot_override") == checkpoint_path &&
                 field(e, "checkpoint") == checkpoint_path && field(e, "checkpoint_loaded") === true &&
                 field(e, "train_player") == args.seat && field(e, "action_selection") == "greedy" &&

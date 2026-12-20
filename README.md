@@ -146,9 +146,14 @@ Activations are recomputed after every optimizer update; GAE, clipping,
 optimizer behavior, and the default four full-batch epochs are unchanged.
 Weights and features remain Float32. The wire format is 22 header, 19 entity
 and 13 candidate words; the entity encoder produces 64 features, including
-13 semantic goal-reference features. The candidate encoder produces 115:
-10 scalar transforms, 19 kind one-hots, 27 verb one-hots, 32 action-identity
-hash bits and 27 offered-verb-mask bits. Candidate word 8 is the verb ID,
+13 semantic goal-reference features. The header encoder adds 16 features
+for workers and their assignments, construction, production, available
+supply, nearby roads, troops and enemy forces. The 131 candidate features
+include 10 scalar transforms, 19 kind one-hots, 27 verb one-hots,
+32 action-identity hash bits, 27 offered-verb-mask bits and 16 features
+for actor orders, target properties, affordability and relative distances.
+All are derived from the same observation, including for historical
+demonstrations. Candidate word 8 is the verb ID,
 words 9–10 are gold/wood cost, word 11 is ready count for a unit-type
 argument (zero otherwise), word 12 is the signed bootstrap score, and word
 13 is the root actor's offered-action mask. At actor selection, each of its
@@ -156,13 +161,12 @@ argument (zero otherwise), word 12 is the signed bootstrap score, and word
 action-menu preflight; Wait, paging, and deeper stages carry zero. The mask
 only describes existing legal choices: no choices are removed. Gold and wood
 normalize by 20,000; ready count normalizes by 32.
-Checkpoint v7/catalog v10/policy v5 rejects legacy files on normal load.
-Explicit v4/v5/v6-to-v7 migration is a non-parity weight warm-start: numeric
-entity identity/reference and obsolete goal encodings are discarded, new
-semantic and mask columns begin at zero, and the PPO optimizer is reset.
-Migration leaves its source untouched, preserves the saved PPO update count,
-and records provenance; it neither provides a runtime compatibility shim nor
-promises identical inference scores. State4 demonstration corpora must be
+Checkpoint v8/catalog v10/policy v6 rejects legacy files on normal load.
+Explicit v7 migration preserves learned weights and initializes the new
+columns to zero. Older v4/v5/v6 migrations discard obsolete numeric identity,
+reference and goal encodings and are not inference-preserving.
+Migration resets the PPO optimizer, leaves its source untouched, preserves
+the saved PPO update count and records provenance. State4 demonstration corpora must be
 freshly recollected as state5, not padded or implicitly converted.
 Batched arithmetic can differ from scalar evaluation by Float32 rounding.
 TCP frames are bulk-decoded, and each selected index is sent in one four-byte
@@ -203,19 +207,23 @@ portable between GPU-enabled and CPU-only hosts.
 Run these commands from `scripts/ai/war1gus`, using private output paths:
 
 ```sh
-julia --project=. migrate_checkpoint.jl SOURCE_V4_V5_OR_V6.jls PRIVATE_V7.jls
-julia --project=. offline_fit.jl FRESH_STATE5_DEMONSTRATIONS.jsonl PRIVATE_V7.jls TRAINED_V7.jls --epochs 3
+julia --project=. migrate_checkpoint.jl SOURCE_V7.jls PRIVATE_V8.jls
+julia --project=. offline_fit.jl FRESH_STATE5_DEMONSTRATIONS.jsonl PRIVATE_V8.jls TRAINED_V8.jls --epochs 3
 ```
 
 The source and destination must differ, and neither tool overwrites an existing
 destination. Migrate the frozen opponent separately before using it with this
-policy. Explicit migration accepts compatible v4, v5, or v6 checkpoints and
-writes v7; normal loading never migrates checkpoints or demonstration data
-implicitly. Start the first offline fit from an explicitly migrated v7
-checkpoint. Later fits can take the previous fitted v7 output as their source
+policy. Explicit migration accepts compatible v4 through v7 checkpoints and
+writes v8; normal loading never migrates checkpoints or demonstration data
+implicitly. Start the first offline fit from a v8 checkpoint.
+Later fits can take the previous fitted v8 output as their source
 for iterative refinement, always writing a distinct fresh destination.
 Demonstration JSONL events must supply freshly collected full state5 packed
 states and zero-based selected indices; old state4 rows cannot be padded.
+`offline_fit.jl` accepts plain `.jsonl` and Zstandard `.jsonl.zst` files.
+Optional `--wait-stride N` keeps the first and every Nth subsequent actor
+Wait in each input game, without dropping productive decisions or their
+target stages. The default (`1`) keeps every row.
 The offline fit reserves at least one training example per semantic stratum
 (stage, verb, product, and structurally referenced actor unit type) before
 drawing an approximately sized held-out set. Singleton capabilities remain in
@@ -230,6 +238,9 @@ entity ordinal; actor Wait has no attributed type. Targets and map coordinates
 remain examples within a command, not separate strata. More productive actor
 examples can expose initiation opportunities, but raising their share also
 risks acting when Wait would preserve an ongoing order.
+For runs with at least two epochs, `--final-learning-rate` can reduce the
+supervised learning rate linearly to a positive final value. Omitting it
+keeps the learning rate constant.
 The fitter reports held-out categorical loss and accuracy after every epoch
 and trains only the actor on full authoritative candidate catalogs.
 The critic receives no fabricated
@@ -264,35 +275,69 @@ and teacher-path observations, not evidence of learned economy capability.
 
 ### Train and evaluate basic match competence
 
-`competence.jl` runs two separate experiments from `scripts/ai/war1gus`.
+Run `competence.jl` from `scripts/ai/war1gus`.
 Use the project's Julia environment, the patched Stratagus engine with `-H`,
 the compiled model server, the matching War1gus launcher and an extracted
 runtime. Set `HOME` to a private directory and `TMPDIR` outside the checkout.
-Use new run directories; per-game native logs and corpora can consume several
-GB. For reproducible CPU fitting, use one Julia and BLAS thread.
+Use new run directories and install `zstd` (included in `nix develop`).
+`competence.jl` creates one temporary copy of the extracted game assets
+per run, not one per parallel game. Maps, logs and writable game state
+remain isolated. The installed data is never modified.
+For reproducible CPU fitting, use one Julia and BLAS thread.
 
 ```sh
 export JULIA_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-julia --project=. competence.jl train "$DATA" "$ENGINE" "$AI_BINARY" \\
+export WAR1GUS_EXPERIMENTS=/mnt/network_share/war1gus
+# Check the share before creating anything; don't fill the system disk if it is offline.
+mountpoint -q /mnt/network_share || exit 1
+mkdir -p "$WAR1GUS_EXPERIMENTS/ai-training/runs"
+RUN="$(mktemp -d "$WAR1GUS_EXPERIMENTS/ai-training/runs/phase3-XXXXXXXX")"
+TRAIN_RUN="$RUN/train" REFINED_RUN="$RUN/refine" EVAL_RUN="$RUN/comparison"
+julia --project=. competence.jl train "$DATA" "$ENGINE" "$AI_BINARY" \
   "$BASELINE" "$TRAIN_RUN"
-julia --project=. competence.jl evaluate "$DATA" "$ENGINE" "$AI_BINARY" \\
-  "$BASELINE" "$EVAL_RUN" "$TRAIN_RUN/candidate.jls" "$LAUNCHER" 32000
+julia --project=. competence.jl refine "$DATA" "$ENGINE" "$AI_BINARY" \
+  "$BASELINE" "$REFINED_RUN" "$TRAIN_RUN"
+julia --project=. competence.jl evaluate "$DATA" "$ENGINE" "$AI_BINARY" \
+  "$TRAIN_RUN/candidate.jls" "$EVAL_RUN" "$REFINED_RUN/candidate.jls" "$LAUNCHER" 32000
+zstd -dc "$EVAL_RUN/comparison.json.zst"
 ```
 
-Training starts from a v7 PPO checkpoint. Eight teacher games produce the
+Training starts from a v8 PPO checkpoint. Eight teacher games produce the
 first fit. Twelve further games hand control from that policy to the teacher
 at different opening stages; only the teacher's verified corrections become
 labels. Forty additional teacher games vary the openings. The final fit
 starts again from the baseline using all 60 training games, never evaluation
-decisions. `first.json` and `candidate.json` record corpus sources, fit
-metrics and checkpoint hashes. The optional `offline_fit.jl --normalize-inputs
-true` used for the final fit estimates feature ranges on training rows only
-and folds the scales into the saved encoder weights. Inference and PPO still
-use ordinary unscaled v7 observations.
+decisions. `first.json.zst` and `candidate.json.zst` record corpus sources,
+fit metrics and checkpoint hashes. The final fit uses `--normalize-inputs true`:
+only training rows determine feature scales, which are folded into saved
+encoder weights. Inference and PPO use the same state5 observations.
 
-Evaluation freezes both policies. Each plays 16 generated games: both races,
-all four seats, and both opponent types on the same eight unseen layouts
-(seeds 8340–8347). `baseline/results.json` and `candidate/results.json` link
+`refine` reuses those 60 game files in place. It collects 32 more openings
+without roads, varying map size and worker count, then eight longer games
+against the scripted AI. It fits all 100 games jointly from the original PPO
+`$BASELINE` over 16 epochs, reducing the learning rate from 0.0015 to 0.00015.
+The fit reads every productive decision and every third actor Wait per game;
+the full labels remain available. To compare the first fit against the PPO
+baseline instead, omit `refine` and evaluate `$BASELINE` against
+`$TRAIN_RUN/candidate.jls`.
+
+**Storage:** `competence.jl` and `curriculum.jl --scenario match` use zstd
+for reports, corpora, summaries and match logs. Live `.jls` checkpoints
+stay in the binary format the game loads. Keep `capabilities.result.json.zst`
+and `demonstrations.jsonl.zst`
+together: an accepted label appears only in the corpus, with a numbered
+reference in the report. `curriculum.jl repromote` checks the corpus digest
+and restores event order before rescoring. The native transcript is compressed
+as it arrives and discarded only after a successful report. Failed games
+retain their transcript for diagnosis. Training streams the game files in
+order without writing a combined dataset. Earlier uncompressed training
+directories are also accepted. `zstd -dc FILE.zst` streams a file to stdout.
+
+Evaluation freezes both policies. Each plays 16 games on eight unseen seeds
+(34308–34315), each with the same seat and opponent on two starts: 64×64
+with three workers and a road, and 128×128 with five workers and no road.
+Each start covers both races, all four seats and both opponent types.
+`baseline/results.json.zst` and `candidate/results.json.zst` link
 to native reports. The independent `progress.gates` require both resource
 deposits, two separate worker training completions, a finished farm and
 barracks, a trained footman/grunt, and damage to an enemy from an explicit
@@ -300,10 +345,14 @@ attack. A command alone earns no credit. `complete` means all five in one
 game. Timeouts are not wins. A separate tournament on the held-out
 Middle Ground observer map plays each seat once against three frozen copies
 of the other checkpoint, then reverses the policies on the identical schedule.
+The generated `combat` totals include all native frontline births, kills
+and razings; tournament `activity` counts production and combat across seats.
+These diagnostics never replace an order-linked gate or a win.
 
-`comparison.json` marks a candidate eligible only after a complete victory for
-each race against each opponent type **and** a nonzero winning rate higher than
-the baseline's in the reversed tournament. This is a minimum gameplay gate,
+`comparison.json.zst` marks a candidate eligible only after a complete victory for
+each race against each opponent type, at least one complete victory on each
+start, **and** a nonzero winning rate higher than the baseline's in the
+reversed tournament. This is a minimum gameplay gate,
 not a statistical strength estimate. No command installs a checkpoint, changes
 the source policy, or promotes on imitation accuracy.
 
@@ -332,14 +381,17 @@ for other scenarios. `--gold` and `--wood` remain explicit overrides; all
 existing fixture defaults and setup remain unchanged.
 
 In **collect**, the teacher uses live harvest/cargo, supply and legal
-construction state to maintain workers, a farm and barracks, repeatedly train
-footmen/grunts beyond two units, and send idle frontline units against extant
-enemy units/buildings. Ordinary buildings require a road-adjacent footprint;
+construction state to assign fresh workers to missing resources and keep
+footmen/grunts in production. With sufficient income, spare supply and troops
+it can add a second barracks. Idle troops prioritize nearby threats and
+enemy production buildings. These decisions only generate demonstrations;
+they never choose the evaluated model's actions.
+Ordinary buildings require a road-adjacent footprint;
 when an affordable needed farm or barracks has none, the idle hall may extend
 the road only at a native-legal site, then retry construction. It does not
 seed forces, publish arbitrary cycle-triggered orders, remove Wait, or modify
 the native candidate menu. In **evaluate**, no
-teacher proposal/event hook is installed: the specified v7 checkpoint selects
+teacher proposal/event hook is installed: the specified v8 checkpoint selects
 actions greedily on the same generated setup. Both paths bind the selected
 seat as local player and end on its non-wall elimination, native zero-opponent
 victory, ordinary draw callback, or cycle timeout. The match report requires
@@ -399,7 +451,7 @@ HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" julia --project=. curriculum.jl 
   --scenario match --race orc --seat 1 --seed 5406 \
   --size 128 --starting-workers 5 --starting-roads 0 --cycles 24000 \
   --prefix-cycles 320 \
-  --runtime "$PRIVATE_RUNTIME" --checkpoint "$PRIVATE_V7" \
+  --runtime "$PRIVATE_RUNTIME" --checkpoint "$PRIVATE_V8" \
   --engine "$PRIVATE_ENGINE" --binary "$PRIVATE_AI_BINARY" \
   --output "$NORMAL_ROOT/prefix-orc-seat1-seed5406-cycle320"
 ```
@@ -446,16 +498,16 @@ existing private paths and `$MATCH_ROOT` a new private directory:
 : "${PRIVATE_RUNTIME:?non-heldout extracted data required}"
 : "${PRIVATE_ENGINE:?native Stratagus binary required}"
 : "${PRIVATE_AI_BINARY:?compiled War1gusAI binary required}"
-: "${PRIVATE_V7:?private compatible collection identity checkpoint required}"
-: "${MATCH_EVAL_V7:?private checkpoint for independent greedy evaluation required}"
+: "${PRIVATE_V8:?private compatible collection identity checkpoint required}"
+: "${MATCH_EVAL_V8:?private checkpoint for independent greedy evaluation required}"
 : "${MATCH_ROOT:?new private output directory required}"
 for mode in collect evaluate; do
   for row in 'human 0 5301' 'human 1 5302' 'human 2 5303' 'human 3 5304' \
              'orc 0 5305' 'orc 1 5306' 'orc 2 5307' 'orc 3 5308'; do
     set -- $row
     race=$1 seat=$2 seed=$3
-    checkpoint=$PRIVATE_V7
-    if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V7; fi
+    checkpoint=$PRIVATE_V8
+    if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V8; fi
     HOME="$PRIVATE_HOME" julia --project=. curriculum.jl "$mode" \
       --scenario match --race "$race" --seat "$seat" --seed "$seed" \
       --size 64 --starting-workers 3 --cycles 24000 \
@@ -492,8 +544,8 @@ for mode in collect evaluate; do
              'orc 0 5405' 'orc 1 5406' 'orc 2 5407' 'orc 3 5408'; do
     set -- $row
     race=$1 seat=$2 seed=$3
-    checkpoint=$PRIVATE_V7
-    if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V7; fi
+    checkpoint=$PRIVATE_V8
+    if [ "$mode" = evaluate ]; then checkpoint=$MATCH_EVAL_V8; fi
     HOME="$PRIVATE_HOME" TMPDIR="$PRIVATE_HOME/tmp" julia --project=. curriculum.jl "$mode" \
       --scenario match --race "$race" --seat "$seat" --seed "$seed" \
       --size 128 --starting-workers 5 --starting-roads 0 --cycles 24000 \
@@ -522,9 +574,9 @@ deadline. Confirm a teacher smoke has completed, with genuine
 cycles cannot expose sustained combat, choose a longer horizon from measured
 gameplay rather than claiming a no-damage timeout succeeded. A timeout is
 recorded as a timeout, never a win.
-Inspect `engine.stdout`/`capabilities.result.json` and native
-publication/job/order/damage receipts per run; `match_play` is a summary, not
-a replacement for the causal proof in the events.
+Inspect `capabilities.result.json.zst` for native publication, job, order
+and damage receipts; `match_play` is a summary, not a replacement for
+the causal proof in the events. Failed runs retain `engine.stdout.zst`.
 
 The collection teacher completes a pending train/build/summon trial only from
 the matching native producer/caster, product, owner, and (for spells) cast
@@ -538,7 +590,7 @@ ordinary native legality preflight. Rejected native publications and
 structurally invalid construction sites retain their existing rejection gates.
 
 Teacher collection is **not learned gameplay**. To compare actual improvement,
-fit a *fresh destination* v7 checkpoint using completed effect-backed state5
+fit a *fresh destination* v8 checkpoint using completed effect-backed state5
 rows (retaining the original corpus and reports), then run the same eight
 `evaluate` settings for baseline and trained checkpoints in different output
 directories. Compare wins versus native opponents, combat receipts, sustained
@@ -552,7 +604,7 @@ coverage. The protected heldout observer remains evaluation-only.
 
 ### Native saved-game cancellation and corpus re-promotion
 
-Use a private extracted runtime, a private v7 checkpoint, and fresh result
+Use a private extracted runtime, a private v8 checkpoint, and fresh result
 directories for each run. Runtime overlay copies current source files but
 excludes the installed `scripts/ai/war1gus` package: installed Julia bundles
 and checkpoints are not copied. Supply the selected policy executable explicitly
@@ -565,17 +617,17 @@ checkpoint learned cancellations.
 ```sh
 : "${AI_ROOT:?Set AI_ROOT to scripts/ai/war1gus}"
 : "${PRIVATE_RUNTIME:?Set PRIVATE_RUNTIME to a private extracted War1gus data directory}"
-: "${PRIVATE_V7:?Set PRIVATE_V7 to a private v7 checkpoint}"
+: "${PRIVATE_V8:?Set PRIVATE_V8 to a private v8 checkpoint}"
 : "${PRIVATE_ENGINE:?Set PRIVATE_ENGINE to the native Stratagus executable}"
 : "${PRIVATE_AI_BINARY:?Set PRIVATE_AI_BINARY to the War1gusAI executable}"
 : "${PROOF_ROOT:?Set PROOF_ROOT to a private directory for new runs}"
 julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" collect --scenario cancellation \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
-  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --checkpoint "$PRIVATE_V8" --engine "$PRIVATE_ENGINE" \
   --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/human-collect"
 julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" evaluate --scenario cancellation \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
-  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --checkpoint "$PRIVATE_V8" --engine "$PRIVATE_ENGINE" \
   --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/human-evaluate"
 
 ```
@@ -613,6 +665,8 @@ julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" repromote \
 
 `repromote` requires distinct original run directories and a new output
 directory; it writes independently promoted demonstrations and source hashes.
+Compressed input reports yield compressed `demonstrations.jsonl.zst` and
+`promotion.json.zst` outputs; plain reports retain their original format.
 For native cancellation collections, re-promotion reuses the archived
 `native_preparation.ready` and `native_execution.batches` receipts; missing or
 incomplete cancellation context is rejected rather than inferred from refund
@@ -673,12 +727,12 @@ trained actor's move opportunity with private paths:
 julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" collect --scenario control \
   --control-key human:owned-trained:unit-footman:move \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
-  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --checkpoint "$PRIVATE_V8" --engine "$PRIVATE_ENGINE" \
   --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/footman-control-collect"
 julia --project="$AI_ROOT" "$AI_ROOT/curriculum.jl" evaluate --scenario control \
   --control-key human:owned-trained:unit-footman:move \
   --race human --seat 0 --seed 41 --runtime "$PRIVATE_RUNTIME" \
-  --checkpoint "$PRIVATE_V7" --engine "$PRIVATE_ENGINE" \
+  --checkpoint "$PRIVATE_V8" --engine "$PRIVATE_ENGINE" \
   --binary "$PRIVATE_AI_BINARY" --output "$PROOF_ROOT/footman-control-evaluate"
 ```
 
@@ -873,7 +927,7 @@ nix develop
 a `stop` line or end of input shuts it down. The flake check exercises that
 lifecycle with a temporary state directory. In `nix develop`, use `bash run.sh`
 to run edited Julia sources without rebuilding the application. The shell
-provides Julia, CMake, gzip and Lua 5.1. Julia writes development
+provides Julia, CMake, gzip, zstd and Lua 5.1. Julia writes development
 caches to `.julia/` and reads packages from the same immutable depot as the
 application build. The complete Julia test suite above also needs War1gus maps.
 
@@ -1091,8 +1145,9 @@ coordinator invocation.
 
 ```sh
 WAR1GUS_DATA_DIR="$HOME/.local/share/stratagus/data.War1gus"
-mkdir -p "$AI_ROOT/ai-training/runs"
-TRAIN_RUN_DIR="$(mktemp -d "$AI_ROOT/ai-training/runs/$(date -u +%Y%m%dT%H%M%S)-XXXXXX")"
+: "${WAR1GUS_EXPERIMENTS:?Set WAR1GUS_EXPERIMENTS to the mounted experiment root}"
+mkdir -p "$WAR1GUS_EXPERIMENTS/ai-training/runs"
+TRAIN_RUN_DIR="$(mktemp -d "$WAR1GUS_EXPERIMENTS/ai-training/runs/$(date -u +%Y%m%dT%H%M%S)-XXXXXX")"
 
 julia --project="$AI_ROOT" "$AI_ROOT/orchestrate.jl" train \
   --launcher "$WAR1GUS_ROOT/result/bin/war1gus" \
@@ -1102,13 +1157,13 @@ julia --project="$AI_ROOT" "$AI_ROOT/orchestrate.jl" train \
   --matches 100 --workers 1 --timeout-cycles 18000 \
   --wall-timeout-seconds 7200 --seed 1 \
   --state-root "$TRAIN_RUN_DIR" \
-  --checkpoint "$AI_ROOT/ai-training/checkpoint.jls" \
+  --checkpoint "$WAR1GUS_EXPERIMENTS/ai-training/checkpoint.jls" \
   --output "$TRAIN_RUN_DIR/train.jsonl"
 ```
 
 This example intentionally omits `--reset`. That continues the model,
 optimizer, and checkpoint-sibling `league/` state from
-`$AI_ROOT/ai-training`, but it does **not** resume an interrupted coordinator
+`$WAR1GUS_EXPERIMENTS/ai-training`, but it does **not** resume an interrupted coordinator
 schedule or its individual matches. A fresh run directory preserves every
 prior coordinator stream and match log. Reusing a run root or output path
 fails instead of truncating existing artifacts; create a new run directory.
@@ -1159,8 +1214,9 @@ version for each checkpoint being compared:
 WAR1GUS_DATA_DIR="$HOME/.local/share/stratagus/data.War1gus"
 : "${EVAL_CHECKPOINT:?Set EVAL_CHECKPOINT to an immutable checkpoint copy}"
 : "${EVAL_OPPONENT:?Set EVAL_OPPONENT to an immutable opponent snapshot}"
-mkdir -p "$AI_ROOT/ai-evaluation/runs"
-EVALUATION_RUN_DIR="$(mktemp -d "$AI_ROOT/ai-evaluation/runs/$(date -u +%Y%m%dT%H%M%S)-XXXXXX")"
+: "${WAR1GUS_EXPERIMENTS:?Set WAR1GUS_EXPERIMENTS to the mounted experiment root}"
+mkdir -p "$WAR1GUS_EXPERIMENTS/ai-evaluation/runs"
+EVALUATION_RUN_DIR="$(mktemp -d "$WAR1GUS_EXPERIMENTS/ai-evaluation/runs/$(date -u +%Y%m%dT%H%M%S)-XXXXXX")"
 printf 'map\ttrain_player\tseed\n%s\t0\t904001\n%s\t1\t904002\n%s\t2\t904003\n%s\t3\t904004\n%s\t0\t904101\n%s\t1\t904102\n%s\t2\t904103\n%s\t3\t904104\n' \
   'maps/4-middle-ground-AI-Observer(5).smp' \
   'maps/4-middle-ground-AI-Observer(5).smp' \
@@ -1295,11 +1351,11 @@ replayed automatically for training.
 For coordinator runs, live files are under that invocation's run directory:
 
 - The coordinator stream is
-  `$AI_ROOT/ai-training/runs/<run-id>/train.jsonl` or
-  `$AI_ROOT/ai-evaluation/runs/<run-id>/evaluate.jsonl`. It contains the
+  `$WAR1GUS_EXPERIMENTS/ai-training/runs/<run-id>/train.jsonl` or
+  `$WAR1GUS_EXPERIMENTS/ai-evaluation/runs/<run-id>/evaluate.jsonl`. It contains the
   schedule and match results, not copied child event streams.
 - Each match has
-  `$AI_ROOT/ai-training/runs/<run-id>/matches/<match-id>/ai.jsonl` (or the
+  `$WAR1GUS_EXPERIMENTS/ai-training/runs/<run-id>/matches/<match-id>/ai.jsonl` (or the
   equivalent evaluation path) for AI JSON events.
 - Each match's `launcher.log` receives child launcher output. A successful
   match requires a native terminal result, a matching model configuration,
@@ -1319,8 +1375,8 @@ For coordinator runs, live files are under that invocation's run directory:
 To follow logs for training match directories that already exist, run:
 
 ```sh
-tail -q -f "$AI_ROOT"/ai-training/runs/*/matches/*/ai.jsonl \
-  "$AI_ROOT"/ai-training/runs/*/matches/*/launcher.log
+tail -q -f "$WAR1GUS_EXPERIMENTS"/ai-training/runs/*/matches/*/ai.jsonl \
+  "$WAR1GUS_EXPERIMENTS"/ai-training/runs/*/matches/*/launcher.log
 ```
 
 The shell expands this glob before `tail` starts, so it sees only match

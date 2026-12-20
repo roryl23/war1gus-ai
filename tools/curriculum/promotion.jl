@@ -184,7 +184,7 @@ end
 execution_dropped(event) = field(event, "type") == "execution_dropped" && field(event, "count", 0) > 0
 
 function promote_corpus(events, destination, race=nothing; prepared=nothing,
-                        executed_batches=nothing, handoff_index=nothing)
+                        executed_batches=nothing, handoff_index=nothing, promoted_positions=nothing)
     # An observation cycle can contain both model and teacher events. Keep
     # the full history for causal exclusions (e.g. a live model Hail missile).
     history = EvidenceIndex(events)
@@ -319,7 +319,7 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
             completed || (accepted[demo] = (waiting["cycle"], waiting["cycle"], false))
         end
     end
-    return open(destination, "w") do out
+    return write_artifact(destination) do out
         promoted = 0
         for event in demonstrations
             window = get(accepted, field(event, "demonstration_id"), nothing)
@@ -330,9 +330,55 @@ function promote_corpus(events, destination, race=nothing; prepared=nothing,
             write_json_value(out, event)
             write(out, '\n')
             promoted += 1
+            isnothing(promoted_positions) || push!(promoted_positions, positions[event])
         end
         promoted
     end
+end
+
+const COMPACT_CORPUS = "demonstrations.jsonl.zst"
+const DEMONSTRATION_REF = "war1gus-ai.demonstration-ref"
+
+# Only replace rows actually emitted by promotion. Rejected demonstrations and
+# prefix events must remain in place for later independent proof checks.
+function compact_receipts!(report, corpus, promoted_positions)
+    report["corpus_sha256"] = checkpoint_digest(corpus)
+    events = report["events"]
+    for (row, position) in enumerate(promoted_positions)
+        events[position] = obj(; type=DEMONSTRATION_REF, row, position)
+    end
+end
+
+function read_capability_report(path)
+    data = read_json(path)
+    events = field(data, "events")
+    reference(e) = field(e, "type") == DEMONSTRATION_REF
+    invalid = ArgumentError("invalid demonstration references: $path")
+    if !haskey(data, "corpus_sha256")
+        events isa AbstractVector && any(reference, events) && throw(invalid)
+        return data
+    end
+    count = field(data, "promoted_records")
+    field(data, "mode") == "collect" && events isa AbstractVector &&
+        count isa Int && 0 <= count <= length(events) || throw(invalid)
+    # The report cannot redirect reads. Bind it to the exact compressed sibling.
+    corpus = joinpath(dirname(path), COMPACT_CORPUS)
+    isfile(corpus) && !islink(corpus) && checkpoint_digest(corpus) == data["corpus_sha256"] ||
+        throw(ArgumentError("missing or mismatched demonstration corpus: $path"))
+    read_artifact(corpus) do io
+        row = 0
+        for (position, event) in enumerate(events)
+            reference(event) || continue
+            row += 1
+            length(event) == 3 && field(event, "row") === row && field(event, "position") === position &&
+                row <= count && !eof(io) || throw(invalid)
+            label = parse_json_object(readline(io))
+            field(label, "type") == "war1gus-ai.demonstration" || throw(invalid)
+            events[position] = label
+        end
+        row == count && eof(io) || throw(invalid)
+    end
+    return data
 end
 
 function validate_prefix_collection(data, events, path)
@@ -405,7 +451,7 @@ function repromote(reports, output)
     end
     # Validate every original before creating any output or rescoring events.
     sources = map(reports) do path
-        data = read_json(path)
+        data = read_capability_report(path)
         events = field(data, "events")
         if field(data, "schema") != 1 || field(data, "mode") != "collect" || field(data, "completed") !== true ||
            field(data, "learning_contract") != MANIFEST["learning_contract"] || !haskey(MANIFEST["normal_races"], field(data, "race")) ||
@@ -421,11 +467,12 @@ function repromote(reports, output)
         (; path, events, race, handoff_index, prepared, executed_batches) = source
         target = joinpath(output, basename(dirname(path)))
         mkdir(target)
-        count = promote_corpus(events, joinpath(target, "demonstrations.jsonl"), race;
+        suffix = endswith(path, ".zst") ? ".zst" : ""
+        count = promote_corpus(events, joinpath(target, "demonstrations.jsonl" * suffix), race;
                                prepared, executed_batches, handoff_index)
         record = obj(; source=realpath(path), source_sha256=checkpoint_digest(path), race,
                      promoted_records=count, learning_contract=MANIFEST["learning_contract"])
-        write_json(joinpath(target, "promotion.json"), record)
+        write_json(joinpath(target, "promotion.json" * suffix), record)
         record
     end
 end
@@ -434,7 +481,7 @@ function combine(reports, output)
     sources = Dict{String,Vector{String}}()
     model_identity = learning_contract = nothing
     for path in reports
-        data = read_json(path)
+        data = read_capability_report(path)
         if field(data, "schema") != 1 || field(data, "mode") != "evaluate"
             throw(ArgumentError("not a model-only engine capability result: $path"))
         end

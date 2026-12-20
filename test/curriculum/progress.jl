@@ -1,21 +1,58 @@
+@testset "Refinement replay does not ingest holdout or development games" begin
+    mktempdir() do root
+        for (group, cases) in pairs(Competence.initial_rounds()), case in cases
+            dir = mkpath(joinpath(root, String(group), Competence.game_name(case...)))
+            write(joinpath(dir, "demonstrations.jsonl"), "training\n")
+        end
+        candidate = first(Competence.replay_sources(root))
+        C.pack_log(candidate)
+        for group in ("holdout", "pressure", "teacher")
+            dir = mkpath(joinpath(root, group, "orc-1-8347-classic"))
+            write(joinpath(dir, "demonstrations.jsonl"), "not training\n")
+        end
+        sources = Competence.replay_sources(root)
+        @test all(path -> C.read_artifact(io -> read(io, String), path) == "training\n", sources)
+        rm(candidate * ".zst")
+        @test_throws ArgumentError Competence.replay_sources(root)
+    end
+end
+
+@testset "Paired evaluation covers every seat without reusing training seeds" begin
+    fixtures = Competence.evaluation_fixtures()
+    training = Set(c[3] for rounds in (Competence.initial_rounds(), Competence.transfer_rounds())
+                   for cases in rounds for c in cases)
+    @test all(c -> c[3] ∉ training, fixtures)
+    for side in ("human", "orc")
+        starts(label) = sort([f[2:4] for f in fixtures if f[1] == side && f[5] == label])
+        @test starts(:standard) == starts(:roadless)
+        @test first.(starts(:standard)) == collect(0:3)
+        @test count(t -> last(t) == "classic", starts(:standard)) == 2
+    end
+end
+
 @testset "Competence requires skills and a win in the same game" begin
     function row(race, opponent; win=true, attack=true)
         gates = Dict(skill => true for skill in Competence.SKILLS)
         gates["attack"] = attack
         gates["victory"] = win
         return obj(; race, opponent, checkpoint_sha256=repeat("a", 64),
+                   opening=opponent == "classic" ? Competence.OPENINGS.roadless : Competence.STANDARD,
+                   combat=obj(frontline_spawns=4, kills=3, razings=win ? 1 : 0),
                    progress=obj(; gates, outcome=win ? "victory" : "timeout"))
     end
     games = [row(r, a) for r in ("human", "orc") for a in ("passive", "classic")]
     summary = Competence.summarize(games)
     @test Competence.eligible(summary, obj(passed=true))
     @test !Competence.eligible(summary, obj(passed=false))
+    standard_only = Competence.summarize([merge(g, obj(opening=Competence.STANDARD)) for g in games])
+    @test !Competence.eligible(standard_only, obj(passed=true))
     games[4] = row("orc", "classic"; attack=false)
     push!(games, row("orc", "classic"; win=false))
     partial = Competence.summarize(games)
     @test !Competence.eligible(partial, obj(passed=true))
     @test partial["by_race_opponent"]["orc-classic"]["complete"] == 1
     @test partial["by_race_opponent"]["orc-classic"]["outcomes"]["victory"] == 1
+    @test partial["by_race_opponent"]["orc-classic"]["combat"] == obj(frontline_spawns=8, kills=6, razings=1)
 end
 
 @testset "A greedy terminal must close the evaluated decisions" begin

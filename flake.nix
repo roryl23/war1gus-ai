@@ -17,7 +17,7 @@
         program = pkgs.lib.getExe ai;
       };
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ ai.julia pkgs.cmake pkgs.lua5_1 pkgs.gzip ];
+        packages = [ ai.julia pkgs.cmake pkgs.lua5_1 pkgs.gzip pkgs.zstd ];
         JULIA_LOAD_PATH = "@:@stdlib";
         shellHook = ''
           export JULIA_PROJECT="$PWD"

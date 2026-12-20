@@ -1789,6 +1789,32 @@ end
  @test War1gusAI._demonstration_record(wait_only, 1).stage == "actor"
 end
 
+@testset "Stream mixed training shards, thinning only actor waits within a game" begin
+ mktempdir() do root
+  raw = joinpath(root, "opening.jsonl")
+  packed = joinpath(root, "second.jsonl.zst")
+  function row(cycle, kind, selected)
+   state = v5_state(; cycle, candidates=[v5_candidate(),
+    v5_candidate(; kind, actor=1, actor_mask=kind == 13 ? 1 : 0)])
+   War1gusAI._event_line("war1gus-ai.demonstration", 0.0, (; state, selected))
+  end
+  write(raw, join([row(10, 13, 0), row(15, 13, 0), row(20, 13, 1), row(25, 14, 1),
+                   row(30, 13, 0), row(35, 13, 0)], '\n'))
+  run(pipeline(`zstd -q --check -c -- $raw`; stdout=packed))
+  cycles(samples) = [sample.observation.header[4] for sample in samples]
+  @test cycles(War1gusAI.read_demonstrations(packed)) == [10, 15, 20, 25, 30, 35]
+  @test cycles(War1gusAI.read_demonstrations([raw, packed]; wait_stride=3)) == repeat([10, 20, 25, 35], 2)
+  @test_throws ArgumentError War1gusAI.read_demonstrations(raw; wait_stride=0)
+  # No successful prefix on truncated input, even if all JSON rows arrived.
+  open(packed, "r+") do io
+   truncate(io, filesize(packed) - 1)
+  end
+  @test_throws ProcessFailedException War1gusAI.read_demonstrations([raw, packed])
+ end
+end
+
+include("packed_replay_tests.jl")
+
 @testset "offline fit learns recorded full-catalog selections without promoting source" begin
  mktempdir() do directory
   source = joinpath(directory, "migrated.jls")
@@ -1838,8 +1864,11 @@ end
   @test occursin("unit-footman", reordered_record.command_identity)
   @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, old_source, output)
   @test !ispath(output)
+  @test_throws ArgumentError War1gusAI.fit_demonstrations!(corpus, source, output;
+   epochs=1, learning_rate=0.01f0, final_learning_rate=0.001f0)
   report = War1gusAI.fit_demonstrations!(corpus, source, output;
-   epochs=8, batch_size=4, seed=51, learning_rate=0.01f0)
+   epochs=8, batch_size=4, seed=51, learning_rate=0.01f0, final_learning_rate=0.001f0)
+  @test [epoch.learning_rate for epoch in report.epochs] ≈ range(0.01f0, 0.001f0; length=8)
   @test report.source_update_count == 37
   @test report.before.accuracy == 0
   @test last(report.epochs).heldout.loss < report.before.loss

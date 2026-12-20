@@ -203,6 +203,23 @@ end
         corpus = joinpath(dir, "demonstrations.jsonl")
         @test C.promote_corpus(timeline, corpus, "human"; prepared=ready, executed_batches=batches) == 1
         @test [parse_json_object(line)["demonstration_id"] for line in eachline(corpus)] == ["first"]
+
+        run = mkdir(joinpath(dir, "dispatch"))
+        compressed = joinpath(run, "demonstrations.jsonl.zst")
+        positions = Int[]
+        count = C.promote_corpus(timeline, compressed, "human"; prepared=ready, executed_batches=batches,
+                                 promoted_positions=positions)
+        report = obj(schema=1, mode="collect", completed=true, race="human", promoted_records=count,
+                     learning_contract=MANIFEST["learning_contract"], events=copy(timeline),
+                     native_preparation=obj(ready=ready), native_execution=obj(sources=provenance, batches=batches))
+        C.compact_receipts!(report, compressed, positions)
+        path = joinpath(run, "capabilities.result.json.zst")
+        write_json(path, report)
+        @test read_json(path)["events"][9] == timeline[9]
+        @test C.read_capability_report(path)["events"] == timeline
+        output = joinpath(dir, "replayed")
+        @test only(C.repromote([path], output))["promoted_records"] == 1
+        @test promotion_rows(joinpath(output, "dispatch", "demonstrations.jsonl.zst")) == [timeline[5]]
     end
 end
 

@@ -16,7 +16,8 @@ function league_events(checkpoint, snapshot, outcomes; seats=0:3, map="arena.smp
         row, outcome = events[i], outcomes[i]
         match_id = row["match_id"]
         record = obj(; type="rollout_terminal", mode="evaluate", match_id, map, outcome,
-                     cycles=outcome == "timeout" ? 300 : 200, trainable_player=row["train_player"], seed=first_seed+i)
+                     cycles=outcome == "timeout" ? 300 : 200, trainable_player=row["train_player"], seed=first_seed+i,
+                     produced_units=outcome == "timeout" ? 0 : 3, completed_buildings=1, kills=2, razings=1)
         performance = obj(checkpoint_loaded=true, checkpoint_before_sha256=checkpoint,
                           checkpoint_after_sha256=checkpoint, snapshot_sha256=snapshot,
                           updates_before=7, updates_after=7, ppo_updates=0, collected_steps=0,
@@ -51,8 +52,12 @@ end
         compare(left, right=backward) = C.league_comparison(save("candidate.jsonl", left), save("baseline.jsonl", right))
         report = compare(forward)
         @test report["passed"] === true
-        @test report["candidate"] == obj(matches=4, wins=1, losses=1, draws=1, timeouts=1,
-                                          win_rate=0.25, checkpoint_sha256=a, snapshot_sha256=b)
+        @test report["candidate"]["activity"] == obj(games_producing_units=3, produced_units=9,
+                                                       completed_buildings=4, kills=8, razings=4)
+        @test report["candidate"]["win_rate"] == 0.25
+        @test report["candidate"]["checkpoint_sha256"] == a
+        @test report["candidate"]["snapshot_sha256"] == b
+        @test report["baseline"]["activity"]["games_producing_units"] == 0
         @test report["baseline"]["timeouts"] == 4
         @test report["baseline"]["checkpoint_sha256"] == b
         @test !compare(league_events(a, b, stalls))["passed"]
@@ -73,6 +78,7 @@ end
             e -> (e[end-1]["action_selection"] = "training_mixture"),
             e -> (e[9]["record"]["trainable_player"] = 0),
             e -> (e[9]["record"]["cycles"] = 200),
+            e -> (e[9]["record"]["produced_units"] = -1),
             e -> (e[10]["performance"]["checkpoint_after_sha256"] = c),
             e -> (e[10]["performance"]["snapshot_sha256"] = c),
             e -> (e[10]["performance"]["updates_after"] = 8),

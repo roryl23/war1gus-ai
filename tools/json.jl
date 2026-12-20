@@ -49,9 +49,44 @@ function write_json_value(io::IO, value)
 end
 
 json_value(value) = sprint(write_json_value, value)
-read_json(path) = parse_json_object(read(path, String))
+read_json(path) = read_artifact(io -> parse_json_object(read(io, String)), path)
+
+# Write beside the target and publish only after both producer and compressor
+# succeed. The child process needs the OS pipe, not a Julia IOBuffer.
+function with_compressed_log(f::Function, path)
+ return mktemp(dirname(path)) do tmp, file
+  result = open(`zstd -q -4 --check -c`, "w", file) do compressor
+   f(compressor.in)
+  end
+  close(file)
+  mv(tmp, path)
+  result
+ end
+end
+
+function write_artifact(f::Function, path)
+ endswith(path, ".zst") || return open(f, path, "w")
+ return with_compressed_log(path) do pipe
+  Base.buffer_writes(pipe, 128 * 1024)
+  result = f(pipe)
+  flush(pipe)
+  result
+ end
+end
+
+# Native server logs have to remain ordinary files while the server is alive.
+function pack_log(path)
+ isfile(path) && filesize(path) > 0 || return
+ target = path * ".zst"
+ write_artifact(target) do io
+  open(input -> write(io, input), path)
+ end
+ rm(path)
+ return target
+end
+
 function write_json(path, value)
- open(path, "w") do io
+ write_artifact(path) do io
   write_json_value(io, value)
   write(io, '\n')
  end

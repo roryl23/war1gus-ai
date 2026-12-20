@@ -1,4 +1,4 @@
-promotion_rows(path) = (parse_json_object(line) for line in eachline(path))
+promotion_rows(path) = C.read_artifact(io -> [parse_json_object(line) for line in eachline(io)], path)
 promotion_cycles(path) = [row["cycle"] for row in promotion_rows(path)]
 
 @testset "Wait demonstration requires a later pending job effect" begin
@@ -98,6 +98,11 @@ end
         result = C.combine([first_path, second_path], output)
         @test issubset(["human:train:unit-peasant", "orc:train:unit-peon"], result["proved"])
         @test result["model_identity"] == identity
+        compressed = second_path * ".zst"
+        write_json(compressed, orc)
+        mixed = C.combine([first_path, compressed], output)
+        @test mixed["proved"] == result["proved"]
+        @test mixed["capabilities"]["orc:train:unit-peon"]["evidence_reports"] == [compressed]
     end
 end
 
@@ -159,6 +164,83 @@ end
         @test C.promote_corpus(events, path, "human"; handoff_index=receipt["handoff_index"]) == 2
         @test promotion_cycles(path) == [10, 15]
         @test all(row["demonstration_id"] == "teacher-1" for row in promotion_rows(path))
+    end
+end
+
+@testset "Compact hybrid reports preserve rejected and prefix rows across mixed re-promotion" begin
+    mktempdir() do dir
+        compact = mkdir(joinpath(dir, "compact"))
+        source = joinpath(compact, "capabilities.result.json.zst")
+        corpus = joinpath(compact, "demonstrations.jsonl.zst")
+        plain = joinpath(mkdir(joinpath(dir, "plain")), "capabilities.result.json")
+        events = _hybrid_train_events()
+        insert!(events, 4, demonstration(10, "teacher-1"; stage="actor", verb="train"))
+        insert!(events, 10, demonstration(11, "unproved"))
+        original = obj(; schema=1, mode="collect", completed=true, race="human", events,
+                       model_identity=obj(checkpoint_used_for_inference=true),
+                       learning_contract=MANIFEST["learning_contract"],
+                       collection=obj(type="model-prefix-then-teacher", prefix_cycles=10, handoff_player=0,
+                                      handoff_index=4, failure_reason=nothing,
+                                      checkpoint_sha256_before="same", checkpoint_sha256_after="same"))
+        write_json(plain, original)
+        positions = Int[]
+        promoted = C.promote_corpus(events, corpus, "human"; handoff_index=4, promoted_positions=positions)
+        report = merge(original, obj(events=copy(events), promoted_records=promoted))
+        C.compact_receipts!(report, corpus, positions)
+        write_json(source, report)
+        @test !isfile(joinpath(compact, "demonstrations.jsonl"))
+        @test !isfile(joinpath(compact, "capabilities.result.json"))
+        stored = read_json(source)["events"]
+        @test positions == [9, 11]
+        @test stored[4] == events[4] && stored[10] == events[10]
+        @test [stored[i]["row"] for i in positions] == [1, 2]
+        @test all(i -> !haskey(stored[i], "state"), positions)
+        labels = C.read_artifact(corpus) do io
+            [parse_json_object(line) for line in eachline(io)]
+        end
+        @test labels == events[positions]
+        @test C.read_capability_report(source)["events"] == events
+        output = joinpath(dir, "recovered")
+        results = C.repromote([plain, source], output)
+        @test [r["promoted_records"] for r in results] == [2, 2]
+        for (name, suffix) in (("plain", ""), ("compact", ".zst"))
+            @test promotion_rows(joinpath(output, name, "demonstrations.jsonl" * suffix)) == labels
+            @test read_json(joinpath(output, name, "promotion.json" * suffix))["promoted_records"] == 2
+        end
+
+        rejected = joinpath(dir, "rejected")
+        function reject(altered)
+            rm(source)
+            write_json(source, altered)
+            @test_throws ArgumentError C.repromote([plain, source], rejected)
+            @test !ispath(rejected)
+        end
+        reject(delete!(copy(report), "corpus_sha256"))
+        reject(merge(report, obj(promoted_records=1)))
+        for (index, change) in ((9, obj(row=2)), (11, obj(row=1)), (9, obj(row=true)), (9, obj(position=4)))
+            modified = copy(stored)
+            modified[index] = merge(modified[index], change)
+            reject(merge(report, obj(events=modified)))
+        end
+        bytes = read(corpus)
+        write(corpus, bytes[1:end-1])
+        reject(report)
+        # Even a matching digest cannot authorize fewer, extra or non-label rows.
+        for rows in (labels[1:1], [labels..., labels[1]], [events[1], labels[2]])
+            rm(corpus)
+            C.write_artifact(corpus) do io
+                for row in rows
+                    println(io, json_value(row))
+                end
+            end
+            reject(merge(report, obj(corpus_sha256=C.checkpoint_digest(corpus))))
+        end
+        elsewhere = joinpath(dir, "other.jsonl.zst")
+        write(elsewhere, bytes)
+        rm(corpus)
+        reject(merge(report, obj(corpus="../other.jsonl.zst")))
+        symlink(elsewhere, corpus)
+        reject(report)
     end
 end
 

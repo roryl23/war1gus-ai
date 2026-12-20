@@ -7,33 +7,44 @@ include("orchestrate.jl")
 end
 import .Curriculum as C
 using .Curriculum: obj, write_json, checkpoint_digest, require_option
-if abspath(PROGRAM_FILE) == (@__FILE__) && !isempty(ARGS) && first(ARGS) == "train"
+if abspath(PROGRAM_FILE) == (@__FILE__) && !isempty(ARGS) && first(ARGS) in ("train", "refine")
  import War1gusAI
 end
 
 const USAGE = """
 Usage: julia --project=. competence.jl train DATA ENGINE AI_BINARY BASELINE NEW_DIR
+       julia --project=. competence.jl refine DATA ENGINE AI_BINARY BASELINE NEW_DIR TRAIN_DIR
        julia --project=. competence.jl evaluate DATA ENGINE AI_BINARY BASELINE NEW_DIR CANDIDATE LAUNCHER [CYCLES]
 Paths are explicit; no run writes to or automatically promotes a source checkpoint.
 """
 const OBSERVER = "maps/4-middle-ground-AI-Observer(5).smp"
 const SKILLS = ("gather", "workers", "construction", "military", "attack")
 
-function play(paths, mode, group, checkpoint, race, seat, seed, opponent, cycles, prefix=0)
- name = "$race-$seat-$seed-$opponent"
+const STANDARD = (size=64, workers=3, roads=1)
+const OPENINGS = (standard=STANDARD, roadless=(size=128, workers=5, roads=0))
+game_name(race, seat, seed, opponent, rest...) = "$race-$seat-$seed-$opponent"
+
+function play(paths, mode, group, checkpoint, race, seat, seed, opponent, cycles, prefix=0, opening=STANDARD)
+ name = game_name(race, seat, seed, opponent)
  dir = joinpath(paths.root, group, name)
  a = C.parse_options([mode, "--scenario", "match", "--runtime", paths.data, "--engine", paths.engine,
                       "--binary", paths.binary, "--output", dir, "--checkpoint", checkpoint,
                       "--race", race, "--seat", string(seat), "--seed", string(seed),
-                      "--opponent-ai", opponent, "--cycles", string(cycles), "--prefix-cycles", string(prefix)])
- result = C.run_scenario(a, C.scenario_inputs(a)...)
- summary = obj(; race, seat, seed, opponent, directory=relpath(dir, paths.root),
+                      "--opponent-ai", opponent, "--cycles", string(cycles), "--prefix-cycles", string(prefix),
+                      "--size", string(opening.size), "--starting-workers", string(opening.workers),
+                      "--starting-roads", string(opening.roads)])
+ result = C.run_scenario(a, C.scenario_inputs(a)...; runtime=paths.runtime)
+ summary = obj(; race, seat, seed, opponent, opening, directory=relpath(dir, paths.root),
                checkpoint_sha256=result["model_identity"]["checkpoint_sha256"])
  if mode == "collect"
   summary["prefix_cycles"] = prefix
   summary["promoted_records"] = result["promoted_records"]
  else
   summary["progress"] = result["progress"]
+  play = result["match_play"]
+  stats = only(s for s in play["end_stats"] if s["player"] == seat)
+  summary["combat"] = obj(frontline_spawns=play["frontline_spawns"],
+                          kills=stats["kills"], razings=stats["razings"])
  end
  println(group, " ", C.json_value(summary))
  return summary
@@ -46,47 +57,85 @@ function collect_round(paths, group, checkpoint, cases)
   play(paths, "collect", group, checkpoint, case...)
  end
  sort!(rows; by=row -> row["directory"])
- write_json(joinpath(paths.root, group, "sources.json"), rows)
- return [joinpath(paths.root, row["directory"], "demonstrations.jsonl") for row in rows]
+ write_json(joinpath(paths.root, group, "sources.json.zst"), rows)
+ return [joinpath(paths.root, row["directory"], C.COMPACT_CORPUS) for row in rows]
 end
 
-function fit(paths, sources, name, epochs, rate, seed; normalize=true)
- # Keep original per-match evidence. Stream a temporary concatenation in
- # deterministic order, independent of worker completion order.
+function fit(paths, sources, name, epochs, rate, seed; normalize=true, wait_stride=1, final_rate=rate)
  target = joinpath(paths.root, "$name.jls")
- mktemp() do corpus, io
-  for path in sources
-   open(input -> write(io, input), path)
-  end
-  close(io)
-  result = War1gusAI.fit_demonstrations!(corpus, paths.base, target; epochs, seed, batch_size=64,
-                                         learning_rate=rate, normalize_inputs=normalize)
-  write_json(joinpath(paths.root, "$name.json"), obj(; source_sha256=checkpoint_digest(paths.base),
-             checkpoint_sha256=checkpoint_digest(target), seed, epochs, learning_rate=rate,
-             normalize_inputs=normalize, sources=relpath.(sources, paths.root), fit=result))
- end
+ result = War1gusAI.fit_demonstrations!(sources, paths.base, target; epochs, seed, batch_size=64,
+                                        learning_rate=rate, final_learning_rate=final_rate,
+                                        normalize_inputs=normalize, wait_stride)
+ write_json(joinpath(paths.root, "$name.json.zst"), obj(; source_sha256=checkpoint_digest(paths.base),
+            checkpoint_sha256=checkpoint_digest(target), seed, epochs, learning_rate=rate, wait_stride,
+            normalize_inputs=normalize, sources=relpath.(sources, paths.root), fit=result))
  return target
 end
 
 race(i) = iseven(i ÷ 4) ? "human" : "orc"
 opponent(i) = iseven(i + i ÷ 4) ? "passive" : "classic"
 
-function train(paths)
- teacher = collect_round(paths, "teacher", paths.base,
-  [(race(i), i % 4, 6712+i, iseven(i + i ÷ 4) ? "classic" : "passive", 9400) for i in 0:7])
- first = fit(paths, teacher, "first", 14, 0.003f0, 6881; normalize=false)
- recovery = collect_round(paths, "recovery", first,
-  [(i < 2 ? "human" : "orc", i, 6824+i, iseven(i) ? "classic" : "passive", 7600, 3200) for i in 0:3])
- # Never label model decisions. Only post-handoff, effect-backed teacher
- # demonstrations on these independently generated training layouts qualify.
+function initial_rounds()
  handoff = (40, 340, 800, 1550, 1050, 780, 275, 45)
- openings = collect_round(paths, "openings", first,
-  [(race(i), mod(i+1+i÷8, 4), 6960+i, opponent(i), 4600, i < 8 ? 0 : handoff[i-7]) for i in 0:15])
- diverse = collect_round(paths, "diverse", paths.base,
-  [(race(i), mod(i+i÷8, 4), 7400+i, opponent(i), 3560) for i in 0:31])
+ return (
+  teacher=[(race(i), i % 4, 6712+i, iseven(i+i÷4) ? "classic" : "passive", 9400) for i in 0:7],
+  recovery=[(i < 2 ? "human" : "orc", i, 6824+i, iseven(i) ? "classic" : "passive", 7600, 3200) for i in 0:3],
+  openings=[(race(i), mod(i+1+i÷8, 4), 6960+i, opponent(i), 4600, i < 8 ? 0 : handoff[i-7]) for i in 0:15],
+  diverse=[(race(i), mod(i+i÷8, 4), 7400+i, opponent(i), 3560) for i in 0:31])
+end
+
+function train(paths)
+ cases = initial_rounds()
+ teacher = collect_round(paths, "teacher", paths.base, cases.teacher)
+ first = fit(paths, teacher, "first", 14, 0.003f0, 6881; normalize=false)
+ recovery = collect_round(paths, "recovery", first, cases.recovery)
+ openings = collect_round(paths, "openings", first, cases.openings)
+ diverse = collect_round(paths, "diverse", paths.base, cases.diverse)
  # Refit from the PPO baseline: the first policy generates recovery states,
  # not the initialization or labels of the final model.
  return fit(paths, [teacher; recovery; openings; diverse], "candidate", 11, 0.001f0, 7691)
+end
+
+# Only replay the 60 known training games, never a recursive glob that could
+# pick up evaluation, development or unrelated demonstrations.
+function replay_sources(root)
+ sources = String[]
+ for (group, cases) in pairs(initial_rounds())
+  for name in sort!([game_name(case...) for case in cases])
+   path = joinpath(root, String(group), name, "demonstrations.jsonl")
+   source = isfile(path * ".zst") ? path * ".zst" : path
+   require_option(isfile(source), "missing training game: $source")
+   push!(sources, source)
+  end
+ end
+ return sources
+end
+
+function transfer_rounds()
+ # Vary one opening constraint at a time, then allow enough play for a
+ # second production line. No held-out map or saved evaluation state is used.
+ cases = Tuple[]
+ for (rotation, (seed, size, workers, cycles)) in enumerate(((9064, 128, 5, 5600),
+      (10268, 64, 5, 5600), (12320, 128, 3, 5600), (12424, 128, 5, 8700)))
+  for i in 0:7
+   push!(cases, (race(i), mod(i+rotation, 4), seed+i, opponent(i+rotation), cycles, 0,
+                 (; size, workers, roads=0)))
+  end
+ end
+ pressure = [(race(i), mod(i+1, 4), 17880+i, "classic", 15000, 0, STANDARD) for i in 0:7]
+ return (; transfer=cases, pressure)
+end
+
+function refine(paths, prior)
+ sources = replay_sources(prior)
+ previous = realpath(joinpath(prior, "candidate.jls"))
+ for (name, cases) in pairs(transfer_rounds())
+  append!(sources, collect_round(paths, String(name), previous, cases))
+ end
+ # Fit all openings jointly from the original PPO checkpoint, rather than
+ # continuing to adapt a policy specialized to the three-worker start.
+ rate = 0.0015f0
+ return fit(paths, sources, "candidate", 16, rate, 7691; wait_stride=3, final_rate=rate/10f0)
 end
 
 function tournament(paths, launcher, name, checkpoint, snapshot, cycles)
@@ -97,24 +146,29 @@ function tournament(paths, launcher, name, checkpoint, snapshot, cycles)
    "--held-out-map", OBSERVER, "--workers", "4", "--matches", "4", "--timeout-cycles", string(cycles),
    "--seed", "9040", "--checkpoint", checkpoint, "--league-snapshot", snapshot])
  withenv("WAR1GUS_AI_BINARY" => paths.binary) do
-  Rollouts.run_orchestration(options)
+  Rollouts.run_orchestration(merge(options, (; compact=true)); runtime=paths.runtime)
  end
- return log
+ return C.pack_log(log)
 end
+
+# Pair the two starts on each seed, seat and opponent. Both policies face
+# exactly these fixtures; development and collection use different layouts.
+evaluation_fixtures() = [(race(i), mod(i+2,4), 34308+i, opponent(i), label)
+                         for i in 0:7 for label in keys(OPENINGS)]
 
 function evaluate(paths, candidate, launcher, cycles)
  base_hash, candidate_hash = checkpoint_digest(paths.base), checkpoint_digest(candidate)
  require_option(base_hash != candidate_hash, "evaluation requires distinct policies")
- # Each layout is played against each opponent type by the exact same seat,
- # before and after fitting. No teacher, exploration or policy updates.
- fixtures = [(race(i), mod(i+2,4), 8340+i, ai) for i in 0:7 for ai in ("passive", "classic")]
+ fixtures = evaluation_fixtures()
  function games(name, checkpoint, expected)
   rows = asyncmap(fixtures; ntasks=8) do fixture
-   game = play(paths, "evaluate", name, checkpoint, fixture..., cycles)
+   side, seat, seed, ai, label = fixture
+   game = play(paths, "evaluate", joinpath(name, String(label)), checkpoint,
+               side, seat, seed, ai, cycles, 0, OPENINGS[label])
    require_option(game["checkpoint_sha256"] == expected, "policy changed between games")
    game
   end
-  write_json(joinpath(paths.root, name, "results.json"), rows)
+  write_json(joinpath(paths.root, name, "results.json.zst"), rows)
   return rows
  end
  baseline = games("baseline", paths.base, base_hash)
@@ -126,42 +180,51 @@ function evaluate(paths, candidate, launcher, cycles)
                 league["baseline"]["checkpoint_sha256"] == base_hash, "tournament policy mismatch")
  result = obj(; cycles, baseline=summarize(baseline), candidate=summarize(learned), league)
  result["promotion_eligible"] = eligible(result["candidate"], league)
- write_json(joinpath(paths.root, "comparison.json"), result)
+ write_json(joinpath(paths.root, "comparison.json.zst"), result)
  return result
 end
 
 eligible(candidate, league) = league["passed"] &&
- all(group -> group["complete_wins"] > 0, values(candidate["by_race_opponent"]))
+ all(group -> group["complete_wins"] > 0, values(candidate["by_race_opponent"])) &&
+ all(group -> group["complete_wins"] > 0, values(candidate["by_opening"]))
 
 function summarize(rows)
- groups = Dict{String,Any}()
- for side in ("human", "orc"), ai in ("passive", "classic")
-  games = [r["progress"] for r in rows if r["race"] == side && r["opponent"] == ai]
+ function score(selected)
+  games = [r["progress"] for r in selected]
   complete(g) = all(skill -> g["gates"][skill], SKILLS)
-  groups["$side-$ai"] = obj(matches=length(games),
+  return obj(matches=length(games),
+   combat=Dict(k => sum((r["combat"][k] for r in selected); init=0) for k in ("frontline_spawns", "kills", "razings")),
    skills=Dict(skill => count(g -> g["gates"][skill], games) for skill in SKILLS),
    complete=count(complete, games), complete_wins=count(g -> complete(g) && g["gates"]["victory"], games),
    outcomes=Dict(outcome => count(g -> g["outcome"] == outcome, games)
                  for outcome in ("victory", "defeat", "draw", "timeout")))
  end
- return obj(checkpoint_sha256=first(rows)["checkpoint_sha256"], by_race_opponent=groups)
+ groups = Dict("$side-$ai" => score([r for r in rows if r["race"] == side && r["opponent"] == ai])
+               for side in ("human", "orc") for ai in ("passive", "classic"))
+ starts = Dict(String(label) => score([r for r in rows if r["opening"] == opening])
+               for (label, opening) in pairs(OPENINGS))
+ return obj(checkpoint_sha256=first(rows)["checkpoint_sha256"], by_race_opponent=groups, by_opening=starts)
 end
 
 function main(args)
- length(args) >= 1 && ((args[1] == "train" && length(args) == 6) ||
-                      (args[1] == "evaluate" && length(args) in (8, 9))) || throw(ArgumentError(USAGE))
+ !isempty(args) && ((args[1] == "train" && length(args) == 6) ||
+                    (args[1] == "refine" && length(args) == 7) ||
+                    (args[1] == "evaluate" && length(args) in (8, 9))) || throw(ArgumentError(USAGE))
  paths = (data=realpath(args[2]), engine=realpath(args[3]), binary=realpath(args[4]),
           base=realpath(args[5]), root=abspath(args[6]))
  require_option(isdir(paths.data) && all(isfile, (paths.engine, paths.binary, paths.base)), USAGE)
- if args[1] == "train"
-  mkdir(paths.root)
-  return train(paths)
+ if args[1] == "evaluate"
+  candidate, launcher = realpath(args[7]), abspath(args[8])
+  cycles = length(args) == 9 ? parse(Int, args[9]) : 32000
+  require_option(isfile(candidate) && isfile(launcher) && cycles >= 256, USAGE)
  end
- candidate, launcher = realpath(args[7]), abspath(args[8])
- cycles = length(args) == 9 ? parse(Int, args[9]) : 32000
- require_option(isfile(candidate) && isfile(launcher) && cycles >= 256, USAGE)
  mkdir(paths.root)
- return evaluate(paths, candidate, launcher, cycles)
+ return C.with_runtime(paths.data) do runtime
+  run = merge(paths, (; runtime))
+  args[1] == "train" && return train(run)
+  args[1] == "refine" && return refine(run, args[7])
+  evaluate(run, candidate, launcher, cycles)
+ end
 end
 end
 

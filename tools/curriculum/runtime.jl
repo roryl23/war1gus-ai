@@ -23,6 +23,12 @@ function parse_events(lines)
  return events
 end
 
+function read_events(path)
+ return read_artifact(path) do io
+  parse_events(eachline(io))
+ end
+end
+
 function free_tcp_port()
  socket = listen(ip"127.0.0.1", 0)
  try
@@ -34,17 +40,17 @@ end
 
 function run_engine(command::Cmd, env, stdout_path, stderr_path, timeout_seconds;
                     timeout_message="Curriculum engine exceeded wall-clock deadline")
- open(stdout_path, "w") do out
+ function launch(out)
   open(stderr_path, "w") do err
    timed_out, status = run_match_process(Cmd(command; dir=ROOT), env, out, timeout_seconds; error_log=err)
    timed_out && println(err, '\n', timeout_message)
    return timed_out ? -9 : status
   end
  end
+ return endswith(stdout_path, ".zst") ? with_compressed_log(launch, stdout_path) : open(launch, stdout_path, "w")
 end
 
-function launch_scenario(a, config, directory)
- runtime = overlay_runtime(a.runtime, directory)
+function launch_scenario(a, config, directory, stdout_path, runtime)
  map_path = generated_map(directory, config, a.seed)
  startup = joinpath(directory, "start.lua")
  # Match openings are ordinary fresh games; prepared-save fixtures keep their own lifecycle.
@@ -68,7 +74,7 @@ function launch_scenario(a, config, directory)
  """)
  env = engine_environment(a, "model.jsonl", a.mode == "collect")
  flags = match ? ["-H"] : String[]
- return run_engine(`$(a.engine) $flags -b -r -u $directory -d $runtime -c $startup`, env, joinpath(a.output, "engine.stdout"),
+ return run_engine(`$(a.engine) $flags -b -r -u $directory -d $runtime -c $startup`, env, stdout_path,
                    joinpath(a.output, "engine.stderr"), 1200)
 end
 
@@ -96,7 +102,7 @@ function collection_metadata!(identity, events, a, before, after)
  model = Dict{String,Any}[]
  if isnothing(reason)
   try
-   model = parse_events(eachline(joinpath(a.output, "model.jsonl")))
+   model = read_events(joinpath(a.output, "model.jsonl"))
   catch err
    err isa Union{SystemError,Base.IOError} || rethrow()
    reason = "model-log-missing"
@@ -203,10 +209,27 @@ function observed_report(events, a, config, status, identity, metadata)
                collection_metadata=metadata, opponent_ai_type=a.opponent_ai)
 end
 
-function run_scenario(a, config, before)
- status = mktempdir(; prefix="war1gus-curriculum-") do directory
-  launch_scenario(a, config, directory)
+function run_scenario(a, config, before; runtime=nothing)
+ compact = a.scenario == "match"
+ stdout_path = joinpath(a.output, compact ? "engine.stdout.zst" : "engine.stdout")
+ result = try
+  status = mktempdir(; prefix="war1gus-curriculum-") do directory
+   assets = isnothing(runtime) ? overlay_runtime(a.runtime, directory) : runtime
+   launch_scenario(a, config, directory, stdout_path, assets)
+  end
+  finish_scenario(a, config, before, status, stdout_path; compact)
+ finally
+  if compact
+   pack_log(joinpath(a.output, "model.jsonl"))
+   pack_log(joinpath(a.output, "engine.stderr"))
+  end
  end
+ # Only a complete, persisted report and corpus supersede the engine transcript.
+ compact && rm(stdout_path)
+ return result
+end
+
+function finish_scenario(a, config, before, status, stdout_path; compact)
  after = try
   checkpoint_digest(a.checkpoint)
  catch err
@@ -216,7 +239,7 @@ function run_scenario(a, config, before)
  if after != before && a.prefix_cycles == 0
   throw(ArgumentError("input checkpoint changed during curriculum run: $before -> $after"))
  end
- events = parse_events(eachline(joinpath(a.output, "engine.stdout")))
+ events = read_events(stdout_path)
  identity = curriculum_identity(a.mode, before)
  metadata = collection_metadata!(identity, events, a, before, after)
  result = observed_report(events, a, config, status, identity, metadata)
@@ -226,30 +249,34 @@ function run_scenario(a, config, before)
   result["progress"] = match_progress(result, a.seat)
  end
  if a.mode == "collect"
-  corpus = joinpath(a.output, "demonstrations.jsonl")
+  corpus = joinpath(a.output, compact ? COMPACT_CORPUS : "demonstrations.jsonl")
+  promoted_positions = compact ? Int[] : nothing
   if a.prefix_cycles > 0
    terminals = [e for e in events if e["type"] == "curriculum_end"]
    metadata["native_outcome"] = length(terminals) == 1 ? field(only(terminals), "outcome") : nothing
    metadata["native_run_completed"] = result["completed"]
    !result["completed"] && isnothing(reason) && (reason = "native-run-incomplete")
    if isnothing(reason)
-    result["promoted_records"] = promote_corpus(events, corpus, a.race; handoff_index=metadata["handoff_index"])
+    result["promoted_records"] = promote_corpus(events, corpus, a.race; promoted_positions,
+                                                handoff_index=metadata["handoff_index"])
     result["promoted_records"] == 0 && (reason = "no-post-handoff-effect-backed-teacher-rows")
    else
-    write(corpus, "")
+    write_artifact(_ -> nothing, corpus)
     result["promoted_records"] = 0
    end
    metadata["failure_reason"] = reason
    result["completed"] &= isnothing(reason)
   else
-   result["promoted_records"] = promote_corpus(events, corpus, a.race)
+   result["promoted_records"] = promote_corpus(events, corpus, a.race; promoted_positions)
   end
+  compact && compact_receipts!(result, corpus, promoted_positions)
  end
- write_json(joinpath(a.output, "capabilities.result.json"), result)
+ write_json(joinpath(a.output, compact ? "capabilities.result.json.zst" : "capabilities.result.json"), result)
  if !result["completed"]
   problem = isnothing(reason) ? "engine run incomplete, rebalanced rules missing, or execution diagnostics dropped" :
             "model-prefix collection failed: $reason"
-  throw(ArgumentError("$problem; inspect $(a.output)/engine.stdout and engine.stderr"))
+  stderr_name = compact && filesize(joinpath(a.output, "engine.stderr")) > 0 ? "engine.stderr.zst" : "engine.stderr"
+  throw(ArgumentError("$problem; inspect $stdout_path and $stderr_name"))
  elseif a.mode == "collect" && result["promoted_records"] == 0
   throw(ArgumentError("no demonstrated action produced a verified real effect; corpus is empty"))
  end

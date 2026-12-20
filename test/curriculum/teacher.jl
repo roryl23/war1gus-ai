@@ -193,6 +193,183 @@ end
             ]
         end
 
+        @testset "Match teacher" begin
+            fixture = read(joinpath(@__DIR__, "match_teacher.lua"), String)
+            run_match(script; race="orc") = teacher_lines(interpreter, fixture * script,
+                "MATCH_TEST_RACE" => race)
+            proposals(lines) = filter(startswith("match:"), lines)
+
+            @testset "Roadless opening: $race, $count workers" for (race, count) in (("human", 3), ("orc", 5))
+                lines = run_match(raw"""
+                    local small = race == 'human'
+                    road, supply, demand = false, 3, small and 3 or 5
+                    if small then harvesters(2, 1) else harvesters(3, 2) end
+                    install()
+                    propose()
+                    road = true
+                    gold = gold - 50
+                    propose()
+                    put(10, farm)
+                    supply, gold, wood = 7, gold - 500, wood - 300
+                    if small then
+                       propose()
+                       put(5, worker, 20, 1)
+                       demand, gold = 4, gold - 350
+                       propose()
+                       put(6, worker, 20, 2)
+                       demand, gold = 5, gold - 350
+                    end
+                    propose()
+                    """; race)
+                @test proposals(lines) == [
+                    "match:1:build-at:unit-road",
+                    "match:2:build-at:unit-$race-farm",
+                    fill("match:1:train:unit-peasant", 5 - count)...,
+                    "match:2:build-at:unit-$race-barracks",
+                ]
+            end
+
+            @testset "Recover a missing resource without losing cargo or orders" begin
+                lines = run_match(raw"""
+                    harvesters(5, 0)
+                    gold, wood, supply = 350, 0, 6
+                    install()
+                    propose()
+                    slots[1].action = 10
+                    propose()
+                    slots[1].action, gold = 1, 349
+                    propose()
+                    gold, supply = 500, 5
+                    propose()
+                    wood = 300
+                    slots[2].held, slots[3].inside, slots[4].action = 100, true, 17
+                    propose()
+                    slots[5].action, slots[5].held = 1, 100
+                    propose()
+                    slots[5].held = 0
+                    propose()
+                    -- Only slot 6 is still harvesting. No idle builder or trainee fits.
+                    for i = 2, 5 do put(i, worker, 17) end
+                    propose()
+                    harvesters(0, 4)
+                    put(6, worker)
+                    propose()
+                    """)
+                @test proposals(lines) == [
+                    "match:1:train:unit-peon",
+                    "match:none", "match:none", "match:none",
+                    "match:5:build-at:unit-orc-farm",
+                    "match:5:return-goods:1",
+                    "match:5:resource-location:30,10",
+                    "match:none",
+                    "match:6:resource:9",
+                ]
+            end
+
+            @testset "Fill the line, then expand only on sustained surplus" begin
+                lines = run_match(raw"""
+                    harvesters(3, 2)
+                    put(10, farm)
+                    put(11, barracks)
+                    put(15, front)
+                    put(16, front)
+                    demand, gold, wood = 7, 1400, 500
+                    install()
+                    propose()
+                    slots[11].action, slots[11].argument = 10, 'unit-ogre'
+                    propose()
+                    slots[11].argument, gold = front, 1399
+                    propose()
+                    gold = 1400
+                    propose()
+                    put(12, barracks, 13)
+                    propose()
+                    supply = 9
+                    propose()
+                    -- A prefix builder has already committed a farm, even
+                    -- though its foundation and the teacher trial are absent.
+                    slots[2].action, slots[2].argument = 17, farm
+                    supply, gold, slots[12].action = 16, 899, 1
+                    propose()
+                    slots[2].action, slots[2].argument = 20, ''
+                    -- One place remains but the original barracks has claimed it.
+                    supply, gold, slots[12].action = 8, 400, 1
+                    propose()
+                    supply = 9
+                    propose()
+                    """)
+                @test proposals(lines) == [
+                    "match:11:train:unit-grunt",
+                    "match:none",
+                    "match:1:train:unit-peon",
+                    "match:2:build-at:unit-orc-barracks",
+                    "match:1:train:unit-peon",
+                    "match:2:build-at:unit-orc-farm",
+                    "match:none", "match:none",
+                    "match:12:train:unit-grunt",
+                ]
+            end
+
+            @testset "Parallel barracks release only on their own births" begin
+                lines = run_match(raw"""
+                    harvesters(5, 2)
+                    put(11, barracks)
+                    put(12, barracks)
+                    install()
+                    publish(propose(), 'first')
+                    slots[11].action, slots[11].argument = 10, front
+                    drain(11)
+                    publish(propose(), 'second')
+                    slots[12].action, slots[12].argument = 10, front
+                    drain(12)
+                    slots[11].action, slots[12].action = 1, 1
+                    propose()
+                    local function birth(cycle, actor, unit)
+                       put(unit, front)
+                       drain(cycle, {{kind = 'spawn', cycle = cycle, actor = actor,
+                           owner = 1, ident = front, unit = unit, x = 10, y = 10}})
+                       propose()
+                    end
+                    birth(13, 12, 15)
+                    birth(14, 11, 16)
+                    """)
+                @test proposals(lines) == [
+                    "match:11:train:unit-grunt", "match:12:train:unit-grunt", "match:none",
+                    "match:12:train:unit-grunt", "match:11:train:unit-grunt",
+                ]
+                events = C.parse_events(lines)
+                @test [(e["attempt_id"], e["actor"], e["unit"], e["key"]) for e in events
+                       if e["type"] == "command_effect"] == [
+                    ("second", 12, 15, "orc:train:unit-grunt"),
+                    ("first", 11, 16, "orc:train:unit-grunt"),
+                ]
+            end
+
+            @testset "Prefer production over a distant worker but engage close threats" begin
+                lines = run_match(raw"""
+                    harvesters(3, 2)
+                    gold, wood = 0, 0
+                    put(15, front)
+                    put(20, worker, 1, 0, 2, 24)
+                    put(21, barracks, 1, 0, 2, 31)
+                    install()
+                    publish(propose(), 'push')
+                    put(22, front, 1, 0, 2, 13)
+                    propose()
+                    slots[15].action = 6
+                    drain(11)
+                    propose()
+                    drain(12, {{kind = 'damage', cycle = 12, actor = 15, target = 21,
+                                amount = 5, x = 31, y = 10}})
+                    slots[15].action = 1
+                    propose()
+                    """)
+                @test proposals(lines) == [
+                    "match:15:attack:21", "match:none", "match:none", "match:15:attack:22",
+                ]
+            end
+        end
+
         @testset "Teacher releases proven train after replacement death and retries timeout: newborn_dies=$newborn_dies" for newborn_dies in (false, true)
             script = raw"""
                 GameCycle = 10

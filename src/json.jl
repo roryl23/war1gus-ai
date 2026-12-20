@@ -159,6 +159,13 @@ function json_object!(cursor::JsonCursor)
   cursor.index = nextind(cursor.text, cursor.index)
  end
 end
+# Shared by the standalone tools and offline learner. The do-block form of
+# open waits for zstd and rejects partial input even after the last JSON row.
+function read_artifact(f::Function, path::AbstractString)
+ endswith(path, ".zst") || return open(f, path)
+ return open(f, `zstd -qdc -- $path`, "r")
+end
+
 function parse_json_object(line::AbstractString)
  cursor = JsonCursor(String(line), firstindex(line))
  json_skip!(cursor)

@@ -22,6 +22,14 @@ function overlay_runtime(source, directory)
  return target
 end
 
+# Share only the private asset tree. The launcher expects this exact XDG
+# layout; writable state, generated maps and saves stay private to each game.
+function with_runtime(f::Function, source)
+ return mktempdir(; prefix="war1gus-rollout-") do home
+  f(overlay_runtime(source, mkpath(joinpath(home, "stratagus"))))
+ end
+end
+
 function child_environment(overrides::AbstractDict{String,String})::Dict{String,String}
  environment = Dict{String,String}(ENV)
  delete!(environment, "LD_LIBRARY_PATH")

@@ -44,6 +44,25 @@
  end
 end
 
+@testset "Interrupted compression cannot replace an existing log or publish a partial report" begin
+ mktempdir() do root
+  log = joinpath(root, "engine.log")
+  archive = log * ".zst"
+  write(log, "native receipt\n")
+  @test_throws ArgumentError C.write_artifact(archive) do io
+   write(io, "incomplete")
+   throw(ArgumentError("invalid final event"))
+  end
+  @test readdir(root) == ["engine.log"]
+  C.pack_log(log)
+  @test C.read_artifact(io -> read(io, String), archive) == "native receipt\n"
+  write(log, "another game\n")
+  @test_throws ArgumentError C.pack_log(log)
+  @test read(log, String) == "another game\n"
+  @test C.read_artifact(io -> read(io, String), archive) == "native receipt\n"
+ end
+end
+
 @testset "Historical reports and mixed diagnostics" begin
  events = C.parse_events(["engine starting", "{truncated", "{}", raw"""{"type":"step","path":"caf\u00e9/\ud834\udd1e","words":[4294967295,0,true,null]}"""])
  @test only(events)["path"] == "café/\U0001d11e"

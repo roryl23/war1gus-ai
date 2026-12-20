@@ -14,6 +14,7 @@ Collect/evaluate require --race human|orc --seat 0..3 --seed N --runtime DIR --c
   --gold N --wood N --starting-workers N   Workers: 1..16 (default 3)
   --starting-roads 0|1                    Match only (default 1)
   --opponent-ai classic|passive            Match opponents (default classic)
+  Match reports and corpora use zstd (.zst); keep the files together.
   --prefix-cycles N                       Match collection: model before teacher handoff
   --magic-spell ID --magic-actor ID --magic-preference manual|auto
   --control-key KEY                       Exact owned-actor capability for control
