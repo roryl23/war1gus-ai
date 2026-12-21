@@ -200,8 +200,9 @@ the final published state. A checkpoint includes model and optimizer state plus
 protocol, observation shape, catalog, reward, policy, and PPO compatibility
 metadata.
 
-GPU training uploads the initial or restored policy and optimizer once and
-keeps them on the GPU across PPO updates. Each update uploads its packed
+GPU training reuses one background worker and its GPU queues until shutdown.
+It uploads the initial or restored policy and optimizer once and keeps them
+on the GPU across PPO updates. Each update uploads its packed
 trajectory batch and publishes a new CPU copy of the trained policy. Optimizer
 buffers return to the CPU only for checkpoints and league snapshots. A manual
 save waits for any GPU update in progress so weights and optimizer state match.

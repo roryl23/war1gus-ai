@@ -288,6 +288,7 @@ function serve(
     save_checkpoint!(trainer)
    end
   finally
+   _stop_gpu_worker!(trainer)
    log_event("server_stop"; host=String(host), port=actual_port)
   end
  end

@@ -1084,6 +1084,8 @@ struct PpoWorkerFailure
  backtrace
 end
 
+const GpuPpoJobs = Channel{Tuple{Vector{TrajectoryFragment},Int}}
+
 mutable struct OnlineTrainer{O,R<:AbstractRNG,D,P<:AiPolicy,G}
  policy::P                  # Published CPU policy; never trained in place.
  device_policy::G           # Worker-owned GPU policy, or nothing for CPU.
@@ -1109,8 +1111,9 @@ mutable struct OnlineTrainer{O,R<:AbstractRNG,D,P<:AiPolicy,G}
  ppo_epochs::Int
  checkpoint_every::Int
  pending_fragments::Vector{TrajectoryFragment}
- worker_active::Bool
  worker_task::Union{Nothing,Task}
+ gpu_jobs::Union{Nothing,GpuPpoJobs}
+ gpu_update_done::Union{Nothing,Base.Event}
  worker_failure::Union{Nothing,PpoWorkerFailure}
  last_update_loss::Union{Nothing,Float32}
  rng::R
@@ -1400,8 +1403,8 @@ function create_trainer(
   selected_temperature,
   selected_device, selected_backend, Float32(gamma), Float32(gae_lambda), Float32(clip_epsilon), Float32(value_coefficient),
   Float32(entropy_coefficient), restored.update_count, 0, selected_path, Int(batch_size),
-  Int(rollout_fragment), Int(ppo_epochs), Int(checkpoint_every), TrajectoryFragment[], false,
-  nothing, nothing, nothing, MersenneTwister(seed), train_player, Int(league_snapshot_every),
+  Int(rollout_fragment), Int(ppo_epochs), Int(checkpoint_every), TrajectoryFragment[],
+  nothing, nothing, nothing, nothing, nothing, MersenneTwister(seed), train_player, Int(league_snapshot_every),
   Int(league_max_snapshots), selected_league_path, selected_override, String[],
  )
  if is_league(trainer)
@@ -1452,12 +1455,10 @@ function save_checkpoint!(trainer::OnlineTrainer)::Nothing
     _rethrow_worker_failure_locked!(trainer)
     # A GPU worker mutates Adam in place. Wait outside both locks so it can
     # publish and write its own checkpoint, then capture one complete generation.
-    if !isnothing(trainer.device_policy) && _worker_busy_locked(trainer)
-     return trainer.worker_task::Task
-    end
+    isnothing(trainer.gpu_update_done) || return trainer.gpu_update_done
     return trainer.policy, _checkpoint_optimizer(trainer), trainer.update_count
    end
-   snapshot isa Task && return snapshot
+   snapshot isa Base.Event && return snapshot
    policy, optimizer_state, update_count = snapshot
    save_policy_checkpoint!(trainer.checkpoint_path, policy, optimizer_state, update_count)
    log_event("checkpoint_saved"; checkpoint=abspath(trainer.checkpoint_path), update_count)
@@ -1556,25 +1557,46 @@ function _train_ppo_batch!(
  policy::AiPolicy,
  optimizer_state,
  fragments::Vector{TrajectoryFragment},
+ scratch,
 )::Tuple{Float32,Int}
  steps, targets, advantages = trajectory_targets_and_advantages(trainer, fragments)
  isempty(steps) && throw(ArgumentError("PPO update has no trajectory steps"))
  packed = _pack_ppo_batch(steps, targets, advantages)
- batch = trainer.training_backend == :cpu ? packed : _ppo_batch_on_device(packed, trainer.training_device)
- return _train_ppo_epochs!(trainer, policy, optimizer_state, batch), length(steps)
+ if isnothing(scratch)
+  return _train_ppo_epochs!(trainer, policy, optimizer_state, packed), length(steps)
+ end
+ loss = GPUArrays.@cached scratch.batch begin
+  batch = _ppo_batch_on_device(packed, trainer.training_device)
+  _train_ppo_epochs!(trainer, policy, optimizer_state, batch, scratch.epoch)
+ end
+ return loss, length(steps)
 end
 
-function _train_ppo_epochs!(trainer::OnlineTrainer, policy::AiPolicy, optimizer_state, batch::AbstractPpoBatch)
+function _train_ppo_epochs!(trainer::OnlineTrainer, policy::AiPolicy, optimizer_state, batch::AbstractPpoBatch, cache=nothing)
  loss = 0.0f0
  for _ in 1:trainer.ppo_epochs
-  result = Flux.withgradient(policy) do trained_policy
-   _ppo_loss(
-    trained_policy, batch, trainer.clip_epsilon,
-    trainer.value_coefficient, trainer.entropy_coefficient, trainer.training_temperature,
-   )
+  if isnothing(cache)
+   loss = _train_ppo_epoch!(trainer, policy, optimizer_state, batch)
+  else
+   loss = GPUArrays.@cached cache _train_ppo_epoch!(trainer, policy, optimizer_state, batch)
   end
-  loss = Float32(result.val)
-  isfinite(loss) || throw(ArgumentError("PPO update produced a non-finite loss"))
+ end
+ return loss
+end
+
+function _train_ppo_epoch!(trainer, policy, optimizer_state, batch)
+ result = Flux.withgradient(policy) do trained_policy
+  _ppo_loss(
+   trained_policy, batch, trainer.clip_epsilon,
+   trainer.value_coefficient, trainer.entropy_coefficient, trainer.training_temperature,
+  )
+ end
+ loss = Float32(result.val)
+ isfinite(loss) || throw(ArgumentError("PPO update produced a non-finite loss"))
+ # Adam updates existing buffers in place. Only the scalar loss escapes the cache.
+ if batch isa DevicePpoBatch
+  _gpu_ppo_update!(optimizer_state, policy, result.grad[1])
+ else
   Flux.update!(optimizer_state, policy, result.grad[1])
  end
  return loss
@@ -1582,7 +1604,6 @@ end
 
 function _record_worker_failure!(trainer::OnlineTrainer, error, backtrace)::Nothing
  lock(trainer.lock) do
-  trainer.worker_active = false
   trainer.worker_failure = PpoWorkerFailure(error, backtrace)
  end
  log_event("ppo_update_failed"; error=sprint(showerror, error))
@@ -1595,11 +1616,13 @@ function _run_ppo_update_worker!(
  optimizer_state,
  fragments::Vector{TrajectoryFragment},
  dispatched_generation::Int,
+ scratch=nothing,
 )::Nothing
  started_at = time_ns()
  try
-  loss, step_count = _train_ppo_batch!(trainer, policy, optimizer_state, fragments)
+  loss, step_count = _train_ppo_batch!(trainer, policy, optimizer_state, fragments, scratch)
   published = isnothing(trainer.device_policy) ? policy : Flux.cpu_device()(policy)
+  isnothing(scratch) || _trim_ppo_scratch!(scratch)
   update_count, checkpoint_due, league_snapshot_due = lock(trainer.lock) do
    trainer.policy_generation == dispatched_generation ||
     throw(ArgumentError("PPO worker published against an unexpected policy generation"))
@@ -1632,10 +1655,6 @@ function _run_ppo_update_worker!(
   end
 
   duration_ms = (time_ns() - started_at) / 1_000_000
-  lock(trainer.lock) do
-   trainer.worker_active = false
-  end
-
   log_event(
    "ppo_update";
    update_count,
@@ -1660,9 +1679,47 @@ function _run_ppo_update_worker!(
  return nothing
 end
 
-function _worker_busy_locked(trainer::OnlineTrainer)::Bool
+# CPU tasks end with their update. GPU tasks retain task-local queues and
+# compiled oneMKL kernels across updates, so wait only for the current batch.
+function _update_completion_locked(trainer::OnlineTrainer)
+ !isnothing(trainer.device_policy) && return trainer.gpu_update_done
  task = trainer.worker_task
- return trainer.worker_active || (!isnothing(task) && !istaskdone(task))
+ return isnothing(task) || istaskdone(task) ? nothing : task
+end
+
+_worker_busy_locked(trainer::OnlineTrainer) = !isnothing(_update_completion_locked(trainer))
+
+function _gpu_worker_loop!(trainer::OnlineTrainer, jobs::GpuPpoJobs)::Nothing
+ scratch = GpuPpoScratch()
+ try
+  for (fragments, generation) in jobs
+   try
+    _run_ppo_update_worker!(trainer, trainer.device_policy, trainer.optimizer_state, fragments, generation, scratch)
+   finally
+    lock(trainer.lock) do
+     notify(trainer.gpu_update_done::Base.Event)
+     trainer.gpu_update_done = nothing
+    end
+   end
+   isnothing(trainer.worker_failure) || break
+  end
+ finally
+  _release_ppo_scratch!(scratch)
+ end
+ return nothing
+end
+
+function _stop_gpu_worker!(trainer::OnlineTrainer)::Nothing
+ task = lock(trainer.lock) do
+  isnothing(trainer.gpu_jobs) && return nothing
+  close(trainer.gpu_jobs)
+  trainer.gpu_jobs = nothing
+  worker = trainer.worker_task
+  trainer.worker_task = nothing
+  return worker
+ end
+ isnothing(task) || wait(task)
+ return nothing
 end
 
 function _schedule_pending_update_locked!(trainer::OnlineTrainer; force::Bool=false)::Bool
@@ -1674,13 +1731,7 @@ function _schedule_pending_update_locked!(trainer::OnlineTrainer; force::Bool=fa
 
  fragments = trainer.pending_fragments
  trainer.pending_fragments = TrajectoryFragment[]
- policy, optimizer_state = if isnothing(trainer.device_policy)
-  deepcopy((trainer.policy, trainer.optimizer_state))
- else
-  trainer.device_policy, trainer.optimizer_state
- end
  dispatched_generation = trainer.policy_generation
- trainer.worker_active = true
  log_event(
   "ppo_update_scheduled";
   update_count=trainer.update_count + 1,
@@ -1690,9 +1741,21 @@ function _schedule_pending_update_locked!(trainer::OnlineTrainer; force::Bool=fa
   forced=force,
  )
  # Spawned tasks inherit the caller's world, which may predate the lazy GPU import.
- trainer.worker_task = Threads.@spawn Base.invokelatest(
-  _run_ppo_update_worker!, trainer, policy, optimizer_state, fragments, dispatched_generation,
- )
+ if isnothing(trainer.device_policy)
+  policy, optimizer_state = deepcopy((trainer.policy, trainer.optimizer_state))
+  trainer.worker_task = Threads.@spawn Base.invokelatest(
+   _run_ppo_update_worker!, trainer, policy, optimizer_state, fragments, dispatched_generation,
+  )
+ else
+  if isnothing(trainer.gpu_jobs)
+   # One slot lets dispatch return under trainer.lock without waiting for the worker.
+   jobs = GpuPpoJobs(1)
+   trainer.gpu_jobs = jobs
+   trainer.worker_task = Threads.@spawn Base.invokelatest(_gpu_worker_loop!, trainer, jobs)
+  end
+  trainer.gpu_update_done = Base.Event()
+  put!(trainer.gpu_jobs, (fragments, dispatched_generation))
+ end
  return true
 end
 
@@ -1919,18 +1982,12 @@ function flush_trajectories!(trainer::OnlineTrainer)::Union{Nothing,Float32}
  is_training(trainer) || return nothing
  loss = nothing
  while true
-  task = lock(trainer.lock) do
-   if _worker_busy_locked(trainer)
-    return trainer.worker_task
-   end
-   _rethrow_worker_failure_locked!(trainer)
-   if _schedule_pending_update_locked!(trainer; force=true)
-    return trainer.worker_task
-   end
-   return nothing
+  completion = lock(trainer.lock) do
+   _worker_busy_locked(trainer) || _schedule_pending_update_locked!(trainer; force=true)
+   return _update_completion_locked(trainer)
   end
-  isnothing(task) && return loss
-  wait(task)
+  isnothing(completion) && return loss
+  wait(completion)
   loss = lock(trainer.lock) do
    _rethrow_worker_failure_locked!(trainer)
    return trainer.last_update_loss
@@ -1959,12 +2016,16 @@ function warmup_training_runtime!()::Nothing
   ppo_epochs=1,
   checkpoint_every=typemax(Int),
  )
- state = _warmup_state()
- session = ClientSession()
- process_step!(trainer, session, UInt32(0), Int32(0), state)
- process_step!(trainer, session, UInt32(1), Int32(1), state)
- process_terminal!(trainer, session, UInt32(2), Int32(1), _warmup_state(terminal=true))
- flush_trajectories!(trainer)
+ try
+  state = _warmup_state()
+  session = ClientSession()
+  process_step!(trainer, session, UInt32(0), Int32(0), state)
+  process_step!(trainer, session, UInt32(1), Int32(1), state)
+  process_terminal!(trainer, session, UInt32(2), Int32(1), _warmup_state(terminal=true))
+  flush_trajectories!(trainer)
+ finally
+  _stop_gpu_worker!(trainer)
+ end
  return nothing
 end
 

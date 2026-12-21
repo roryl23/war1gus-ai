@@ -1,4 +1,130 @@
+import GPUArrays
 using KernelAbstractions: @kernel, @index, @localmem, @synchronize, get_backend
+
+# Uploads live for the entire batch; gradients and activations live for one
+# epoch. The worker's ordered stream can reuse each pool at its own boundary.
+mutable struct GpuPpoScratch
+ batch::GPUArrays.AllocCache
+ epoch::GPUArrays.AllocCache
+end
+
+GpuPpoScratch() = GpuPpoScratch(GPUArrays.AllocCache(), GPUArrays.AllocCache())
+
+# Ragged batches can introduce new allocation sizes forever. Limit what we
+# retain between updates, not the size of a batch that can be trained.
+const GPU_PPO_RETAIN_BYTES = 128 * 1024^2
+
+function _release_ppo_scratch!(scratch::GpuPpoScratch)
+ GPUArrays.unsafe_free!(scratch.epoch)
+ GPUArrays.unsafe_free!(scratch.batch)
+end
+
+function _trim_ppo_scratch!(scratch::GpuPpoScratch)
+ sizeof(scratch.batch) + sizeof(scratch.epoch) <= GPU_PPO_RETAIN_BYTES && return
+ _release_ppo_scratch!(scratch)
+ # Replace the pools too: the allocator keeps per-size bookkeeping after free.
+ scratch.batch = GPUArrays.AllocCache()
+ scratch.epoch = GPUArrays.AllocCache()
+ return
+end
+
+# ClipNorm acts on each parameter separately. A single workgroup owns a
+# tensor, so the norm and both Adam moments need no inter-kernel handoff.
+const _ADAM_LANES = 128
+
+@kernel inbounds=true function _gpu_clip_adam!(
+ parameter, gradient, first_moment, second_moment, beta, powers, eta, epsilon, limit, norms, slot,
+)
+ lane = @index(Local, Linear)
+ partial = @localmem Float32 (_ADAM_LANES,)
+ scale = @localmem Float32 (1,)
+ peak = 0.0f0
+ for i in lane:_ADAM_LANES:length(gradient)
+  peak = max(peak, abs(gradient[i]))
+ end
+ partial[lane] = peak
+ @synchronize()
+ if lane == 1
+  largest = 0.0f0
+  for j in 1:_ADAM_LANES
+   largest = max(largest, partial[j])
+  end
+  # Match norm's rescaling for finite gradients whose squares overflow
+  # or underflow. Leave NaN/Inf in the sum for the host error check.
+  square = largest * largest
+  rescale = !isfinite(Float32(length(gradient)) * square) || iszero(square)
+  scale[1] = rescale && isfinite(largest) && largest > 0.0f0 ? largest : 1.0f0
+ end
+ @synchronize()
+ total = 0.0f0
+ for i in lane:_ADAM_LANES:length(gradient)
+  total += abs2(gradient[i] / scale[1])
+ end
+ partial[lane] = total
+ @synchronize()
+ if lane == 1
+  sum_squares = 0.0f0
+  for j in 1:_ADAM_LANES
+   sum_squares += partial[j]
+  end
+  magnitude = scale[1] * sqrt(sum_squares)
+  partial[1] = magnitude
+  norms[slot] = magnitude
+ end
+ @synchronize()
+ magnitude = partial[1]
+ if isfinite(magnitude)
+  factor = iszero(magnitude) ? 1.0f0 : min(limit / magnitude, 1.0f0)
+  for i in lane:_ADAM_LANES:length(parameter)
+   g = gradient[i] * factor
+   m = beta[1] * first_moment[i] + (1.0f0 - beta[1]) * g
+   v = beta[2] * second_moment[i] + (1.0f0 - beta[2]) * abs2(g)
+   first_moment[i] = m
+   second_moment[i] = v
+   parameter[i] -= m / (1.0f0 - powers[1]) / (sqrt(v / (1.0f0 - powers[2])) + epsilon) * eta
+  end
+ end
+end
+
+# The policy, its Flux.setup tree and its gradient share this layer layout.
+_ppo_layers(p) = (p.header_encoder, p.entity_encoder, p.candidate_encoder,
+                  p.score_head.layers..., p.value_head.layers...)
+
+function _gpu_ppo_update!(optimizer, policy::AiPolicy, gradient)
+ layers = _ppo_layers(policy)
+ norms = similar(policy.header_encoder.bias, 2 * length(layers))
+ launch = _gpu_clip_adam!(get_backend(norms), _ADAM_LANES)
+ slot = 0
+ for (layer, state, grad) in zip(layers, _ppo_layers(optimizer), _ppo_layers(gradient))
+  grad isa Union{Nothing,ChainRulesCore.AbstractZero} && continue
+  for field in (:weight, :bias)
+   leaf = getproperty(state, field)
+   dx = getproperty(grad, field)
+   (leaf.frozen || dx isa Union{Nothing,ChainRulesCore.AbstractZero}) && continue
+   parameter = getproperty(layer, field)
+   clip, adam = leaf.rule.opts
+   if clip.p != 2 || !clip.throw
+    # A restored checkpoint may have non-default clipping semantics.
+    Flux.update!(leaf, parameter, dx)
+    continue
+   end
+   clip_state, (m, v, powers) = leaf.state
+   beta = Float32.(adam.beta)
+   slot += 1
+   launch(parameter, dx, m, v, beta, powers, Float32(adam.eta), Float32(adam.epsilon),
+          Float32(clip.omega), norms, slot; ndrange=_ADAM_LANES)
+   leaf.state = (clip_state, (m, v, powers .* beta))
+  end
+ end
+ # Preserve ClipNorm's non-finite failure without reading two scalars per
+ # tensor. The worker never publishes a failed update or reuses its state.
+ if slot > 0
+  for magnitude in Array(view(norms, 1:slot))
+   isfinite(magnitude) || throw(DomainError(magnitude, "non-finite PPO gradient norm"))
+  end
+ end
+ return nothing
+end
 
 struct DevicePpoBatch{M,I,F} <: AbstractPpoBatch
  headers::M

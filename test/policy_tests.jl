@@ -206,6 +206,41 @@ function same_optimizer_state(actual, expected)
  )
 end
 
+function check_fused_ppo_update(device)
+ reference = War1gusAI.create_policy(seed=14)
+ optimizer = Flux.setup(War1gusAI._ppo_optimizer(), reference)
+ optimizer.candidate_encoder.bias.frozen = true
+ policy, state = device(deepcopy((reference, optimizer)))
+ gradient = Flux.state(War1gusAI.create_policy(seed=15))
+ # Cover clipped matrices, unclipped biases, overflowing squared norms and
+ # zero gradients with existing momentum. An absent gradient must skip Adam.
+ for step in 1:3
+  for (i, array) in enumerate(policy_gradient_arrays(gradient))
+   fill!(array, step == 3 ? 0.0f0 : isodd(i) ? -0.5f0 : 0.01f0)
+  end
+  if step == 2
+   gradient.header_encoder.weight[1] = 1.0f20
+   gradient.score_head.layers[2].bias[1] = -4.0f0
+  end
+  dx = step == 2 ? merge(gradient, (entity_encoder=nothing,)) : gradient
+  Flux.update!(optimizer, reference, dx)
+  War1gusAI._gpu_ppo_update!(state, policy, device(dx))
+  for (actual, expected) in zip(Flux.trainables((policy, state)), Flux.trainables((reference, optimizer)))
+   @test Array(actual) ≈ expected atol = 2f-6 rtol = 2f-5
+  end
+  @test state.entity_encoder.weight.state[2][3] == optimizer.entity_encoder.weight.state[2][3]
+  @test state.candidate_encoder.bias.state[2][3] == optimizer.candidate_encoder.bias.state[2][3]
+ end
+ for bad in (Inf32, NaN32)
+  gradient.header_encoder.weight[end] = bad
+  @test_throws DomainError War1gusAI._gpu_ppo_update!(state, policy, device(gradient))
+ end
+end
+
+@testset "fused per-tensor ClipNorm and Adam match Flux" begin
+ check_fused_ppo_update(Flux.cpu_device())
+end
+
 @testset "first GPU request can train and save without preloading oneAPI" begin
  mktempdir() do directory
   checkpoint = joinpath(directory, "cold.jls")
@@ -223,6 +258,7 @@ end
    @test saved.update_count == 1
    @test saved.model_state == Flux.state(trainer.policy)
    @test all_optimizer_arrays_on_cpu(saved.optimizer_state)
+   War1gusAI._stop_gpu_worker!(trainer)
   end
  end
 end
@@ -263,6 +299,7 @@ import oneAPI
    before_optimizer = gpu ? Flux.cpu_device()(trainer.optimizer_state) : deepcopy(trainer.optimizer_state)
    fragments = representative_ppo_fragments(trainer.policy)
    if gpu
+    check_fused_ppo_update(trainer.training_device)
     steps, targets, advantages = War1gusAI.trajectory_targets_and_advantages(trainer, fragments)
     packed = War1gusAI._pack_ppo_batch(steps, targets, advantages)
     gpu_batch = War1gusAI._ppo_batch_on_device(packed, trainer.training_device)
@@ -397,12 +434,17 @@ import oneAPI
     buffers = Flux.trainables((league.device_policy, league.optimizer_state))
     @test length(buffers) > length(Flux.trainables(league.device_policy))
     @test all(buffer -> !(buffer isa Array), buffers)
+    worker = nothing
     for generation in 2:3
      previous = league.policy
      previous_state = model_state_snapshot(previous)
      push!(league.pending_fragments, only(representative_ppo_fragments(previous)))
      @test isfinite(War1gusAI.flush_trajectories!(league))
      @test league.update_count == generation
+     generation == 2 && (worker = league.worker_task)
+     @test league.worker_task === worker
+     @test !istaskdone(worker::Task)
+     @test isnothing(War1gusAI.flush_trajectories!(league))
      @test Flux.state(previous) == previous_state
      @test Flux.state(league.policy) != previous_state
      @test Flux.state(league.policy) == Flux.state(Flux.cpu_device()(league.device_policy))
@@ -431,6 +473,48 @@ import oneAPI
     @test concurrent.update_count == 4
     @test concurrent.model_state == Flux.state(league.policy)
     @test same_optimizer_state(concurrent.optimizer_state, Flux.cpu_device()(league.optimizer_state))
+    War1gusAI._stop_gpu_worker!(league)
+    @test istaskdone(worker)
+    @test isnothing(league.worker_task)
+
+    # Change all three packed dimensions, skip entity Adam once, then reuse
+    # the original shape. Compare against fresh, uncached GPU temporaries.
+    reference, optimizer = trainer.training_device((trainer.policy, trained_optimizer))
+    for empty in (true, false)
+     fragment = only(representative_ppo_fragments(trainer.policy))
+     if empty
+      fragment = War1gusAI.TrajectoryFragment(fragment.steps[3:3], 0.0f0, false)
+     end
+     batch = War1gusAI._pack_ppo_batch(
+      War1gusAI.trajectory_targets_and_advantages(trainer, [fragment])...,
+     )
+     expected_loss = War1gusAI._train_ppo_epochs!(
+      trainer, reference, optimizer, War1gusAI._ppo_batch_on_device(batch, trainer.training_device),
+     )
+     push!(trainer.pending_fragments, fragment)
+     @test War1gusAI.flush_trajectories!(trainer) ≈ expected_loss atol = 2f-5
+     # The final actor bias is a common logit shift. Adam can amplify
+     # roundoff in its zero-sum gradient without changing the policy.
+     expected_policy = Flux.cpu_device()(reference)
+     for observation in representative_ppo_observations()
+      scores, value = War1gusAI._policy_forward(trainer.policy, observation)
+      expected_scores, expected_value = War1gusAI._policy_forward(expected_policy, observation)
+      @test value ≈ expected_value atol = 2f-5
+      @test War1gusAI.training_action_log_probabilities(scores, observation.candidates) ≈
+            War1gusAI.training_action_log_probabilities(expected_scores, observation.candidates) atol = 2f-5
+     end
+     for (actual, expected) in zip(Flux.trainables(trainer.optimizer_state), Flux.trainables(optimizer))
+      @test Array(actual) ≈ Array(expected) atol = 2f-5 rtol = 3f-4
+     end
+    end
+
+    # A failure on a reused worker must wake waiters without publishing another generation.
+    trainer.entropy_coefficient = Float32(NaN)
+    push!(trainer.pending_fragments, only(representative_ppo_fragments(trainer.policy)))
+    @test_throws ArgumentError War1gusAI.flush_trajectories!(trainer)
+    @test_throws ArgumentError War1gusAI.save_checkpoint!(trainer)
+    @test trainer.update_count == 3
+    War1gusAI._stop_gpu_worker!(trainer)
    end
    restored_before = model_state_snapshot(restored.policy)
    push!(restored.pending_fragments, only(representative_ppo_fragments(restored.policy)))
@@ -937,7 +1021,7 @@ end
   task = learner.worker_task
   @test !isnothing(task)
   War1gusAI.flush_trajectories!(learner)
-  @test istaskdone(task::Task)
+  @test istaskdone(task::Task) == (learner.training_backend == :cpu)
   @test learner.update_count == 1
   @test learner.policy_generation == 1
   @test isempty(learner.pending_fragments)
@@ -994,7 +1078,7 @@ end
   @test trainer.update_count == 0
   @test length(trainer.pending_fragments) == 1
   @test isnothing(trainer.worker_task)
-  @test !trainer.worker_active
+  @test !War1gusAI._worker_busy_locked(trainer)
   @test !War1gusAI.process_terminal!(trainer, session, UInt32(1), Int32(-1_000), terminal)
   @test_throws ArgumentError War1gusAI.process_step!(trainer, session, UInt32(2), Int32(0), live)
   @test !isnothing(War1gusAI.flush_trajectories!(trainer))
@@ -1037,7 +1121,7 @@ end
    @test War1gusAI.process_terminal!(trainer, training, UInt32(1), Int32(99), terminal)
    scheduled = trainer.worker_task
    @test !isnothing(scheduled)
-   @test trainer.worker_active
+   @test War1gusAI._worker_busy_locked(trainer)
    @test !istaskdone(scheduled::Task)
    @test trainer.update_count == 0
    @test trainer.policy === actor_policy
@@ -1049,7 +1133,7 @@ end
   end
 
   War1gusAI.flush_trajectories!(trainer)
-  @test istaskdone(task::Task)
+  @test istaskdone(task::Task) == (trainer.training_backend == :cpu)
   @test trainer.update_count == 1
   @test trainer.policy !== actor_policy
   @test (trainer.optimizer_state === actor_optimizer) == (trainer.training_backend != :cpu)
@@ -1063,7 +1147,7 @@ end
   War1gusAI.flush_trajectories!(trainer)
   @test trainer.update_count == 1
   @test trainer.policy_generation == 1
-  @test !trainer.worker_active
+  @test !War1gusAI._worker_busy_locked(trainer)
   payload = open(deserialize, checkpoint)
   @test payload.update_count == 1
  end
@@ -1092,6 +1176,7 @@ end
    task = trainer.worker_task
    @test !isnothing(task)
    @test_throws ArgumentError War1gusAI.flush_trajectories!(trainer)
+   War1gusAI._stop_gpu_worker!(trainer)
    @test istaskdone(task::Task)
    @test !isnothing(trainer.worker_failure)
    @test_throws ArgumentError War1gusAI.save_checkpoint!(trainer)
@@ -1469,7 +1554,7 @@ end
   @test War1gusAI.process_terminal!(evaluation, train_session, UInt32(1), Int32(1_000), terminal)
   @test evaluation.update_count == 0
   @test isempty(evaluation.pending_fragments)
-  @test !evaluation.worker_active
+  @test !War1gusAI._worker_busy_locked(evaluation)
   @test isnothing(evaluation.worker_task)
 
   read_only_path = joinpath(directory, "read-only.jls")
@@ -1486,7 +1571,7 @@ end
   War1gusAI.process_terminal!(readonly, readonly_session, UInt32(1), Int32(-1_000), readonly_terminal)
   @test readonly.update_count == 0
   @test !ispath(read_only_path)
-  @test !readonly.worker_active
+  @test !War1gusAI._worker_busy_locked(readonly)
   @test isnothing(readonly.worker_task)
  end
 end
